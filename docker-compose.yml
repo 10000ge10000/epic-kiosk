@@ -71,11 +71,18 @@ services:
       - CLAIM_BATCH_SIZE=${CLAIM_BATCH_SIZE:-5}
       - CLAIM_BATCH_INTERVAL_SECONDS=${CLAIM_BATCH_INTERVAL_SECONDS:-600}
       - PROMOTION_REFRESH_INTERVAL_SECONDS=${PROMOTION_REFRESH_INTERVAL_SECONDS:-3600}
-      # 机场代理配置（连接 zen-airport-proxy 容器的 27 个 Slot 端口）
-      - WARP_PROXY_HOST=zen-airport-proxy
-      - WARP_PROXY_START_PORT=19025
-      - WARP_PROXY_COUNT=27
-      - WARP_EXPECT_WARP=false
+      # 双层双池代理配置 (WARP 主池优先 -> 机场备用池自动降级)
+      - WARP_PRIMARY_HOST=zen-warp-1
+      - WARP_PRIMARY_START_PORT=19000
+      - WARP_PRIMARY_COUNT=16
+      - WARP_FALLBACK_HOST=zen-airport-proxy
+      - WARP_FALLBACK_START_PORT=19025
+      - WARP_FALLBACK_COUNT=27
+      - ENABLE_PROXY_FALLBACK_POOL=true
+      - WARP_PROXY_HOST=zen-warp-1
+      - WARP_PROXY_START_PORT=19000
+      - WARP_PROXY_COUNT=16
+      - WARP_EXPECT_WARP=true
       - WARP_CONTROL_URL_TEMPLATE=
       # 可选历史数据偏移量，默认不补偿。
       - CLAIM_HISTORY_OFFSET=${CLAIM_HISTORY_OFFSET:-0}
@@ -121,6 +128,8 @@ services:
     cpus: "2.00"
     pids_limit: 800
     shm_size: "512m"
+    tmpfs:
+      - /tmp:size=1g,uid=1002,gid=1002,mode=1777
     volumes:
       - ./data:/app/data
       - ./data:/app/app/volumes
@@ -140,9 +149,9 @@ services:
       - CAPTCHA_SILICONFLOW_API_KEY_FILE=/run/secrets/captcha_siliconflow_api_key
       - CAPTCHA_GEMINI_API_KEY_FILE=/run/secrets/captcha_gemini_api_key
       - CAPTCHA_PRIMARY_API_KEY_FILE=${CAPTCHA_PRIMARY_API_KEY_FILE:-/run/secrets/captcha_gemini_api_key}
-      - TASK_TIMEOUT_SECONDS=600
-      - TASK_SOFT_TIMEOUT_SECONDS=480
-      - TASK_MIN_GAME_BUDGET_SECONDS=180
+      - TASK_TIMEOUT_SECONDS=900
+      - TASK_SOFT_TIMEOUT_SECONDS=750
+      - TASK_MIN_GAME_BUDGET_SECONDS=90
       - TASK_LOCK_SECONDS=9000
       - BROWSER_TASK_CONCURRENCY=1
       - ORDER_HISTORY_FAILURE_COOLDOWN_SECONDS=60
@@ -151,16 +160,24 @@ services:
       - HCAPTCHA_RESPONSE_TIMEOUT=${HCAPTCHA_RESPONSE_TIMEOUT:-90}
       - HCAPTCHA_PAYLOAD_TIMEOUT=${HCAPTCHA_PAYLOAD_TIMEOUT:-90}
       - HCAPTCHA_FRAME_TIMEOUT=20
-      - HCAPTCHA_SOLVE_MAX_ATTEMPTS=2
+      - HCAPTCHA_SOLVE_MAX_ATTEMPTS=15
       - HCAPTCHA_LOG_DIR=/app/data/logs/hcaptcha
-      # 机场代理（连接 zen-airport-proxy 容器）
-      - HTTP_PROXY=http://zen-airport-proxy:19025
-      - HTTPS_PROXY=http://zen-airport-proxy:19025
-      # 代理池配置（27 个 Mixed 端口，多国轮换）
-      - WARP_PROXY_HOST=zen-airport-proxy
-      - WARP_PROXY_START_PORT=19025
-      - WARP_PROXY_COUNT=27
-      - WARP_EXPECT_WARP=false
+      # 默认初始代理（连接 zen-warp-1 容器）
+      - HTTP_PROXY=http://zen-warp-1:19000
+      - HTTPS_PROXY=http://zen-warp-1:19000
+      # 双层双池代理配置 (WARP 主池优先 -> 机场备用池自动降级)
+      - WARP_PRIMARY_HOST=zen-warp-1
+      - WARP_PRIMARY_START_PORT=19000
+      - WARP_PRIMARY_COUNT=16
+      - WARP_FALLBACK_HOST=zen-airport-proxy
+      - WARP_FALLBACK_START_PORT=19025
+      - WARP_FALLBACK_COUNT=27
+      - ENABLE_PROXY_FALLBACK_POOL=true
+      # 代理池兼容配置（16 个 WARP 端口）
+      - WARP_PROXY_HOST=zen-warp-1
+      - WARP_PROXY_START_PORT=19000
+      - WARP_PROXY_COUNT=16
+      - WARP_EXPECT_WARP=true
       - WARP_CONTROL_URL_TEMPLATE=
       # 内部服务不走代理（修复入库 API 失败问题）
       - NO_PROXY=web,epic-web,redis,epic-redis,localhost,127.0.0.1

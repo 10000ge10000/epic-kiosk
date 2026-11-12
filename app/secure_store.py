@@ -742,6 +742,30 @@ def cycle_run_dispatch_status(db_path: str, run_id: str) -> tuple[str, str]:
     return row["email"], row["cycle_id"]
 
 
+def reconcile_stale_running_tasks(db_path: str, error_type: str = "worker_interrupted") -> int:
+    """
+    自愈异常中断或服务重启时残留在 running 状态的历史任务，将其置为 failed 状态。
+    自愈异常中断或服务重启时残留在 running 状态以及超时滞留的历史任务，将其置为 failed 状态。
+    避免 system_stats 幽灵报错以及调度器无法重新接管该账号的问题。
+    """
+    now = utc_now()
+    with connect(db_path) as conn:
+        cursor = conn.execute(
+            """
+            UPDATE task_runs
+            SET state='failed',
+                error_type=?,
+                status_message='任务因服务重启或意外中断终止，已自动重置为失败状态',
+                finished_at=?,
+                updated_at=?
+            WHERE state='running'
+               OR (state IN ('queued', 'deferred') AND (julianday('now') - julianday(created_at)) * 24 > 2)
+            """,
+            (error_type, now, now),
+        )
+        return cursor.rowcount
+
+
 def task_cycle_is_active(db_path: str, retry_data: dict[str, object]) -> bool:
     cycle_id = str(retry_data.get("cycle_id", "")).strip()
     if not cycle_id:
@@ -766,6 +790,12 @@ def mark_cycle_complete_if_ready(db_path: str, run_id: str) -> bool:
             ).fetchone()
             if assignment:
                 cycle_id = str(assignment["cycle_id"]).strip()
+        if not cycle_id:
+            active_promo = conn.execute(
+                "SELECT cycle_id FROM promotion_state WHERE singleton_id=1"
+            ).fetchone()
+            if active_promo:
+                cycle_id = str(active_promo["cycle_id"]).strip()
         if not cycle_id:
             return True
         if not expected_raw:

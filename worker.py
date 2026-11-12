@@ -78,10 +78,26 @@ PATHS_TO_CHECK = [
 
 # ============================================================
 # 🌐 WARP 代理配置
+# 🌐 双层双池代理配置 (Tiered Dual-Pool Proxy)
 # ============================================================
 WARP_PROXY_HOST = os.getenv("WARP_PROXY_HOST", "epic-warp")
 WARP_PROXY_START_PORT = int(os.getenv("WARP_PROXY_START_PORT", os.getenv("WARP_PROXY_PORT", "19000")))
 WARP_PROXY_COUNT = max(1, int(os.getenv("WARP_PROXY_COUNT", "1")))
+# 主代理池 (Primary: Cloudflare WARP 容器，优先使用干净原生出口)
+WARP_PRIMARY_HOST = os.getenv("WARP_PRIMARY_HOST", os.getenv("WARP_PROXY_HOST", "zen-warp-1"))
+WARP_PRIMARY_START_PORT = int(os.getenv("WARP_PRIMARY_START_PORT", os.getenv("WARP_PROXY_START_PORT", "19000")))
+WARP_PRIMARY_COUNT = max(1, int(os.getenv("WARP_PRIMARY_COUNT", os.getenv("WARP_PROXY_COUNT", "16"))))
+
+# 备用代理池 (Fallback: 机场多国商用代理池，当 WARP 全网受风控时无缝兜底)
+WARP_FALLBACK_HOST = os.getenv("WARP_FALLBACK_HOST", "zen-airport-proxy")
+WARP_FALLBACK_START_PORT = int(os.getenv("WARP_FALLBACK_START_PORT", "19025"))
+WARP_FALLBACK_COUNT = max(1, int(os.getenv("WARP_FALLBACK_COUNT", "27")))
+ENABLE_PROXY_FALLBACK_POOL = os.getenv("ENABLE_PROXY_FALLBACK_POOL", "true").lower() in ("true", "1", "yes", "on")
+
+# 保持原有单一变量兼容引用
+WARP_PROXY_HOST = WARP_PRIMARY_HOST
+WARP_PROXY_START_PORT = WARP_PRIMARY_START_PORT
+WARP_PROXY_COUNT = WARP_PRIMARY_COUNT
 WARP_CONTROL_URL_TEMPLATE = os.getenv("WARP_CONTROL_URL_TEMPLATE", "").strip()
 WARP_CONTROL_RESTART_RETRIES = int(os.getenv("WARP_CONTROL_RESTART_RETRIES", "3"))
 WARP_CONTROL_RESTART_BACKOFF_SECONDS = int(os.getenv("WARP_CONTROL_RESTART_BACKOFF_SECONDS", "5"))
@@ -327,35 +343,38 @@ def next_retry_warp_index(error_type: str, current_index: int) -> int:
     return (current_index + 1) % WARP_PROXY_COUNT
 
 
+_CURRENT_TASK_PROXY_URL: str = ""
+
+
 def get_warp_proxy_port(idx: int) -> int:
-    return WARP_PROXY_START_PORT + idx
+    return WARP_PRIMARY_START_PORT + idx
 
 
 def get_warp_proxy_url(idx: int) -> str:
-    return f"http://{WARP_PROXY_HOST}:{get_warp_proxy_port(idx)}"
+    global _CURRENT_TASK_PROXY_URL
+    if _CURRENT_TASK_PROXY_URL:
+        return _CURRENT_TASK_PROXY_URL
+    return f"http://{WARP_PRIMARY_HOST}:{get_warp_proxy_port(idx)}"
 
 
-def check_warp_proxy(idx: int = 0) -> tuple[bool, str]:
+def check_proxy_endpoint(host: str, port: int, timeout: int = 5) -> tuple[bool, str]:
     """
-    检测指定 WARP 出口是否可用。
-
-    只检测代理连通性和出口 IP，不检测 Epic Games；Epic 有 Cloudflare 挑战，需浏览器验证。
+    检测指定代理端点 (host:port) 是否可用并获取其真实出口 IP。
     """
-    proxy_port = get_warp_proxy_port(idx)
-    proxy_url = get_warp_proxy_url(idx)
+    proxy_url = f"http://{host}:{port}"
     proxies = {"http": proxy_url, "https": proxy_url}
 
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5)
-        result = sock.connect_ex((WARP_PROXY_HOST, proxy_port))
+        sock.settimeout(min(4, timeout))
+        result = sock.connect_ex((host, port))
         sock.close()
 
         if result != 0:
-            return False, f"WARP 代理端口不可达: {WARP_PROXY_HOST}:{proxy_port}"
+            return False, f"代理端口不可达: {host}:{port}"
 
         try:
-            ip_resp = requests.get("https://api.ipify.org", proxies=proxies, timeout=10)
+            ip_resp = requests.get("https://api.ipify.org", proxies=proxies, timeout=timeout)
             if ip_resp.status_code == 200:
                 ip = ip_resp.text.strip()
                 return True, ip
@@ -371,28 +390,37 @@ def check_warp_proxy(idx: int = 0) -> tuple[bool, str]:
         return False, str(e)[:50]
 
 
-def quick_probe_proxy(idx: int, timeout: float = 0.5) -> bool:
-    """毫秒级快速探测代理端口 TCP 连通性（默认 500ms 超时）。"""
+def check_warp_proxy(idx: int = 0) -> tuple[bool, str]:
+    """检测指定 WARP 主池出口是否可用（保留向后兼容接口）。"""
     port = get_warp_proxy_port(idx)
+    return check_proxy_endpoint(WARP_PRIMARY_HOST, port)
+
+
+def quick_probe_endpoint(host: str, port: int, timeout: float = 0.3) -> bool:
+    """毫秒级快速探测代理端口 TCP 连通性。"""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout)
-            return sock.connect_ex((WARP_PROXY_HOST, port)) == 0
+            return sock.connect_ex((host, port)) == 0
     except Exception:
         return False
 
 
+def quick_probe_proxy(idx: int, timeout: float = 0.5) -> bool:
+    """毫秒级快速探测 WARP 主池代理端口 TCP 连通性。"""
+    port = get_warp_proxy_port(idx)
+    return quick_probe_endpoint(WARP_PRIMARY_HOST, port, timeout)
+
+
 def get_fast_healthy_proxy_index(preferred_idx: int, max_scan: int = 10) -> int:
     """从首选端口开始快速探测，若异常则在毫秒级内自动顺延至下一个健康端口。"""
-    if WARP_PROXY_COUNT <= 1:
+    if WARP_PRIMARY_COUNT <= 1:
         return 0
-    # 先快速探测首选端口（通常耗时 1~5ms）
     if quick_probe_proxy(preferred_idx, timeout=0.5):
         return preferred_idx
 
-    # 首选端口不通，立即在毫秒级内探测备用端口
-    for step in range(1, min(max_scan, WARP_PROXY_COUNT)):
-        candidate = (preferred_idx + step) % WARP_PROXY_COUNT
+    for step in range(1, min(max_scan, WARP_PRIMARY_COUNT)):
+        candidate = (preferred_idx + step) % WARP_PRIMARY_COUNT
         if quick_probe_proxy(candidate, timeout=0.4):
             print(
                 f"⚡ 端口 {get_warp_proxy_port(preferred_idx)} 异常，毫秒级快速顺延至健康出口: "
@@ -404,8 +432,12 @@ def get_fast_healthy_proxy_index(preferred_idx: int, max_scan: int = 10) -> int:
 
 class ProxyReadinessResult(tuple):
     """同时兼容 tuple 解包 (is_ready, actual_index) 与条件判断 if ensure_warp_ready(...):"""
-    def __new__(cls, is_ready: bool, actual_index: int):
+    def __new__(cls, is_ready: bool, actual_index: int, proxy_url: str = "", pool_name: str = "primary"):
         return super().__new__(cls, (bool(is_ready), int(actual_index)))
+
+    def __init__(self, is_ready: bool, actual_index: int, proxy_url: str = "", pool_name: str = "primary"):
+        self.proxy_url = proxy_url
+        self.pool_name = pool_name
 
     def __bool__(self) -> bool:
         return self[0]
@@ -437,7 +469,7 @@ def clear_blocked_exit_ips() -> None:
         print("🧹 已重置出口 IP 风控黑名单")
 
 
-def mark_exit_ip_blocked(ip: str, ttl_seconds: int = 1800) -> None:
+def mark_exit_ip_blocked(ip: str, ttl_seconds: int = 86400) -> None:
     if not ip or not r:
         return
     try:
@@ -450,7 +482,9 @@ def mark_exit_ip_blocked(ip: str, ttl_seconds: int = 1800) -> None:
 
 def block_current_exit_ip(warp_index: int) -> None:
     try:
-        raw = r.get(f"metrics:warp:{warp_index}")
+        raw = r.get("metrics:warp:current")
+        if not raw:
+            raw = r.get(f"metrics:warp:{warp_index}")
         if raw:
             data = json.loads(raw)
             exit_ip = data.get("exit_ip")
@@ -460,67 +494,146 @@ def block_current_exit_ip(warp_index: int) -> None:
         pass
 
 
+def _record_proxy_metric(idx: int, status: str, exit_ip: str, pool_name: str, port: int) -> None:
+    with suppress(Exception):
+        payload = json.dumps({
+            "status": status,
+            "exit_ip": exit_ip,
+            "pool": pool_name,
+            "port": port,
+            "updated_at": int(time.time()),
+        })
+        r.set(f"metrics:warp:{idx}", payload, ex=300)
+        r.set("metrics:warp:current", payload, ex=300)
+
+
 def ensure_warp_ready(preferred_index: int = 0) -> ProxyReadinessResult:
-    """Check proxy readiness with sub-second failover across slots and bypass blocked exit IPs."""
+    """
+    两级双池代理调度器 (Tiered Dual-Pool Router)：
+    1. 优先在 WARP 主池中寻找未被 Epic 风控黑名单拦截的干净出口；
+    2. 当 WARP 主池所有出口均落入风控黑名单或不可达时，自动无缝降级切换至机场备用池；
+    3. 若备用池也全部落入黑名单，降级放行最佳历史出口兜底。
+    """
+    global _CURRENT_TASK_PROXY_URL
     if not os.getenv("HTTP_PROXY") and not os.getenv("HTTPS_PROXY"):
         print("ℹ️ Proxy is not configured; skip readiness check")
+        _CURRENT_TASK_PROXY_URL = ""
         with suppress(Exception):
-            r.setex(
+            r.set(
                 f"metrics:warp:{preferred_index}",
-                300,
                 json.dumps({"status": "not_configured", "updated_at": int(time.time())}),
+                ex=300,
             )
-        return ProxyReadinessResult(True, preferred_index)
+        return ProxyReadinessResult(True, preferred_index, "", "none")
 
-    # 1. 毫秒级选择健康端口
-    actual_index = get_fast_healthy_proxy_index(preferred_index)
-    actual_port = get_warp_proxy_port(actual_index)
-    print(f"🔍 Checking proxy: {WARP_PROXY_HOST}:{actual_port} [index={actual_index}]")
+    # ============================================================
+    # 阶段 1: 优先扫描 WARP 主池 (Primary Pool: zen-warp-1:19000~19015)
+    # ============================================================
+    primary_host = WARP_PRIMARY_HOST
+    primary_start = WARP_PRIMARY_START_PORT
+    primary_count = WARP_PRIMARY_COUNT
+    norm_idx = preferred_index % primary_count if primary_count > 0 else 0
 
-    # 2. 验证真实出口并自动避让受风控 IP
-    max_attempts = min(6, WARP_PROXY_COUNT)
-    for attempt in range(1, max_attempts + 1):
-        success, info = check_warp_proxy(actual_index)
+    last_warp_ip = ""
+    last_warp_idx = norm_idx
+    last_warp_port = primary_start + norm_idx
+    max_warp_scan = min(16, primary_count)
+
+    for step in range(max_warp_scan):
+        cand_idx = (norm_idx + step) % primary_count
+        cand_port = primary_start + cand_idx
+
+        # 毫秒级快速探测 TCP 端口
+        if not quick_probe_endpoint(primary_host, cand_port, timeout=0.4):
+            continue
+
+        success, info = check_proxy_endpoint(primary_host, cand_port, timeout=5)
         if success:
             exit_ip = info
+            last_warp_ip = exit_ip
+            last_warp_idx = cand_idx
+            last_warp_port = cand_port
+
             if is_exit_ip_blocked(exit_ip):
-                if attempt < max_attempts and WARP_PROXY_COUNT > 1:
-                    print(f"⚠️ 出口 IP {exit_ip} 处于 Epic 风控拦截名单，快速顺延探测下一个端口... [{attempt}/{max_attempts}]")
-                    actual_index = (actual_index + 1) % WARP_PROXY_COUNT
-                    actual_port = get_warp_proxy_port(actual_index)
+                print(f"⚠️ [主池 WARP] 出口 IP {exit_ip} 处于 Epic 风控黑名单，顺延探测下一个端口... [{step+1}/{max_warp_scan}]")
+                continue
+
+            # 命中纯净 WARP 出口！
+            proxy_url = f"http://{primary_host}:{cand_port}"
+            _CURRENT_TASK_PROXY_URL = proxy_url
+            print(f"✅ [主池 WARP] 命中纯净出口 - IP: {exit_ip} ({primary_host}:{cand_port})")
+            _record_proxy_metric(cand_idx, "healthy", exit_ip, "primary", cand_port)
+            return ProxyReadinessResult(True, cand_idx, proxy_url, "primary")
+
+    # ============================================================
+    # 阶段 2: WARP 主池耗尽，自动无缝降级切换至机场备用池 (Fallback Pool)
+    # ============================================================
+    if ENABLE_PROXY_FALLBACK_POOL and WARP_FALLBACK_COUNT > 0:
+        print(f"🚨 [主池 WARP] 所有可用出口均已被 Epic 风控拉黑或不可达，自动无缝降级切换至机场备用池 ({WARP_FALLBACK_HOST})...")
+        fallback_host = WARP_FALLBACK_HOST
+        fallback_start = WARP_FALLBACK_START_PORT
+        fallback_count = WARP_FALLBACK_COUNT
+        fb_start_idx = preferred_index % fallback_count
+        max_fb_scan = min(27, fallback_count)
+
+        last_fb_ip = ""
+        last_fb_idx = fb_start_idx
+        last_fb_port = fallback_start + fb_start_idx
+
+        for step in range(max_fb_scan):
+            cand_idx = (fb_start_idx + step) % fallback_count
+            cand_port = fallback_start + cand_idx
+
+            if not quick_probe_endpoint(fallback_host, cand_port, timeout=0.4):
+                continue
+
+            success, info = check_proxy_endpoint(fallback_host, cand_port, timeout=5)
+            if success:
+                exit_ip = info
+                last_fb_ip = exit_ip
+                last_fb_idx = cand_idx
+                last_fb_port = cand_port
+
+                if is_exit_ip_blocked(exit_ip):
+                    print(f"⚠️ [备用池 机场] 出口 IP {exit_ip} 处于 Epic 风控黑名单，顺延探测下一个端口... [{step+1}/{max_fb_scan}]")
                     continue
-                else:
-                    # 所有轮换均落入黑名单，说明发生全池误杀，自愈重置
-                    print(f"⚠️ 代理池出口均处于风控名单中，触发自愈清空拦截黑名单，放行出口: {exit_ip}")
-                    clear_blocked_exit_ips()
 
-            print(f"✅ Proxy ready - exit IP: {exit_ip}")
-            with suppress(Exception):
-                r.setex(
-                    f"metrics:warp:{actual_index}",
-                    300,
-                    json.dumps({"status": "healthy", "exit_ip": exit_ip, "updated_at": int(time.time())}),
-                )
-            return ProxyReadinessResult(True, actual_index)
+                # 命中可用机场出口！
+                proxy_url = f"http://{fallback_host}:{cand_port}"
+                _CURRENT_TASK_PROXY_URL = proxy_url
+                print(f"🛡️ [备用池 机场] 命中可用出口 - IP: {exit_ip} ({fallback_host}:{cand_port})")
+                _record_proxy_metric(cand_idx, "healthy_fallback", exit_ip, "fallback", cand_port)
+                return ProxyReadinessResult(True, cand_idx, proxy_url, "fallback")
 
-        print(f"⚠️ Proxy check failed [{attempt}/{max_attempts}]: {info}")
-        if attempt < max_attempts and WARP_PROXY_COUNT > 1:
-            actual_index = (actual_index + 1) % WARP_PROXY_COUNT
-            actual_port = get_warp_proxy_port(actual_index)
-            print(f"⚡ 尝试切换到下一个备选端口: {actual_port} [index={actual_index}]")
+        # 备用池所有出口也处于黑名单中，降级放行最近响应的机场出口
+        if last_fb_ip:
+            proxy_url = f"http://{fallback_host}:{last_fb_port}"
+            _CURRENT_TASK_PROXY_URL = proxy_url
+            print(f"⚠️ 连续轮换出口均处于风控记录中，降级放行机场备用出口: {last_fb_ip} ({last_fb_port})")
+            _record_proxy_metric(last_fb_idx, "degraded_fallback", last_fb_ip, "fallback", last_fb_port)
+            return ProxyReadinessResult(True, last_fb_idx, proxy_url, "fallback_degraded")
 
-    print("❌ Proxy readiness check failed after failover")
+    # 若备用池未启用或无法连接，降级放行最近响应的 WARP 出口
+    if last_warp_ip:
+        proxy_url = f"http://{primary_host}:{last_warp_port}"
+        _CURRENT_TASK_PROXY_URL = proxy_url
+        print(f"⚠️ 连续轮换出口均处于风控记录中，降级放行 WARP 主池出口: {last_warp_ip} ({last_warp_port})")
+        _record_proxy_metric(last_warp_idx, "degraded_primary", last_warp_ip, "primary", last_warp_port)
+        return ProxyReadinessResult(True, last_warp_idx, proxy_url, "primary_degraded")
+
+    print("❌ 所有代理池健康探测均失败")
+    _CURRENT_TASK_PROXY_URL = ""
     with suppress(Exception):
-        r.setex(
-            f"metrics:warp:{actual_index}",
-            300,
+        r.set(
+            f"metrics:warp:{preferred_index}",
             json.dumps({"status": "unhealthy", "updated_at": int(time.time())}),
+            ex=300,
         )
-    return ProxyReadinessResult(False, actual_index)
+    return ProxyReadinessResult(False, preferred_index, "", "none")
 
 
 def restart_warp_for_retry(email: str, reason: str, warp_index: int = 0) -> bool:
-    """保留兼容桩：机场代理池由 Mihomo 底座自动维护连接与容灾，无需外部重启。"""
+    """保留兼容桩：双池调度器自动维护连接与故障转移，无需外部重启。"""
     return True
 
 def reset_profile_for_retry(profile_id: str, ref: str) -> int:
@@ -601,10 +714,9 @@ def schedule_failure_retry(task_data: dict, error_type: str, warp_index: int | N
         "page_timeout": (1, PAGE_TIMEOUT_RETRY_DELAY_SECONDS, "页面导航超时"),
         "task_deadline": (1, 900, "任务软期限已到"),
         # 结账确认失败（Mechanism C）：
-        # 优化为 2 次退避重试：第 1 次 1800s（30分钟），第 2 次 3600s（1小时），
-        # 每次重试均自动轮换代理出口（next_retry_warp_index），
-        # 大幅提高最终捡漏与入库成功率，同时避免短期密集并发冲击出口。
-        "checkout_failed": (2, (1800, 3600), "结账确认失败"),
+        # 优化为 3 次退避重试：第 1 次 180s（3分钟），第 2 次 300s（5分钟），第 3 次 600s（10分钟）
+        # 每次重试均自动轮换代理出口（next_retry_warp_index），大幅提高最终捡漏与入库成功率
+        "checkout_failed": (3, (180, 300, 600), "结账确认失败"),
         # Cloudflare 5秒盾拦截（节点风控）：2分钟后换新端口重试
         "cloudflare_blocked": (2, (120, 600), "Cloudflare 5秒盾拦截"),
     }
@@ -795,6 +907,28 @@ def report_success(email, game_title, run_id=None):
 
     print(f"Game report abandoned: account={account_ref(email)} title={game_title}")
     return False
+
+
+def clean_tmp_runtime_artifacts() -> None:
+    """清理单次任务留下的 /tmp 验证码临时切片与 Playwright/Xvfb 孤儿目录，防止撑爆 tmpfs"""
+    import glob, shutil
+    hcaptcha_dir = Path("/tmp/hcaptcha")
+    if hcaptcha_dir.exists():
+        for item in hcaptcha_dir.iterdir():
+            try:
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item, ignore_errors=True)
+                elif item.is_file() and not item.is_symlink():
+                    item.unlink(missing_ok=True)
+            except Exception:
+                pass
+    for pattern in ["/tmp/playwright-artifacts-*", "/tmp/xvfb-run.*"]:
+        for p in glob.glob(pattern):
+            try:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+            except Exception:
+                pass
 
 def clean_user_profile(profile_id):
     """普通瘦身优化"""
@@ -1352,15 +1486,18 @@ def run_task(task_data):
     set_task_feedback(task_data, status="🚀 初始化环境...", state="running")
 
     # ============================================================
-    # 🌐 代理检测与毫秒级快速顺延选优
+    # 🌐 代理检测与毫秒级快速顺延选优 (WARP 主池优先 -> 机场备用池降级)
     # ============================================================
-    is_ready, warp_index = ensure_warp_ready(warp_index)
+    proxy_res = ensure_warp_ready(warp_index)
+    is_ready, warp_index = proxy_res[0], proxy_res[1]
+    active_proxy_url = getattr(proxy_res, "proxy_url", "") or get_warp_proxy_url(warp_index)
+
     if not is_ready:
         set_task_feedback(
             task_data,
             status="❌ 网络代理不可用",
             result="proxy_unavailable",
-            hint="代理端口探测与故障转移均失败，请检查机场代理服务",
+            hint="主备代理池探测与故障转移均失败，请检查代理服务",
             state="failed",
             error_type="proxy_unavailable",
         )
@@ -1386,8 +1523,8 @@ def run_task(task_data):
     if disk_percent >= 85:
         env["EPIC_DISABLE_DEBUG_ARTIFACTS"] = "1"
     env["ENABLE_APSCHEDULER"] = "false"
-    env["HTTP_PROXY"] = get_warp_proxy_url(warp_index)
-    env["HTTPS_PROXY"] = get_warp_proxy_url(warp_index)
+    env["HTTP_PROXY"] = active_proxy_url
+    env["HTTPS_PROXY"] = active_proxy_url
 
     cmd = ["xvfb-run", "-a", "python3", "app/deploy.py"]
 
@@ -1817,6 +1954,7 @@ def run_task(task_data):
             terminate_process_group(process)
         cleanup_residual_browser_processes()
         reap_child_processes()
+        clean_tmp_runtime_artifacts()
         runtime_metrics = log_worker_runtime_health(f"after_task:{ref}")
         duration = time.monotonic() - started_at
         print(
@@ -1844,6 +1982,11 @@ def run_task(task_data):
 
 def main_loop():
     log_worker_boot_info()
+    with suppress(Exception):
+        from app.secure_store import reconcile_stale_running_tasks
+        reconciled = reconcile_stale_running_tasks(DB_PATH)
+        if reconciled > 0:
+            print(f"🧹 启动自愈：已将 {reconciled} 个异常中断的历史 running 任务标记为 failed")
     cipher = CredentialCipher.from_environment()
     threading.Thread(target=worker_heartbeat_loop, name="worker-heartbeat", daemon=True).start()
     while True:

@@ -357,6 +357,8 @@ class EpicSettings(AgentConfig):
     cache_dir: Path = Path("/tmp/hcaptcha/.cache")
     challenge_dir: Path = Path("/tmp/hcaptcha/.challenge")
     captcha_response_dir: Path = Path("/tmp/hcaptcha/.captcha")
+    # 复用规则库持久化（存放在挂载卷 /app/data 下，避免重复下载）
+    custom_skills_path: Path | None = Path("/app/data/hcaptcha_skills")
 
     ENABLE_APSCHEDULER: bool = Field(default=True)
     TASK_TIMEOUT_SECONDS: int = Field(default=900)
@@ -376,6 +378,122 @@ settings = EpicSettings()
 logger.info(f"🎯 API 提供商: {API_PROVIDER}")
 logger.info(f"🔐 验证码模型: {settings.CAPTCHA_MODEL} (备用: {settings.CAPTCHA_MODEL_FALLBACK})")
 logger.info(f"🤖 主力模型: {settings.PRIMARY_MODEL} (备用: {settings.PRIMARY_MODEL_FALLBACK})")
+
+# ==========================================
+# 辅助函数：结构化输出与容错 JSON 提取
+# ==========================================
+def normalize_json_for_schema(data: Any) -> Any:
+    if isinstance(data, list):
+        return [normalize_json_for_schema(item) for item in data]
+    if not isinstance(data, dict):
+        return data
+
+    normalized = {}
+    for k, v in data.items():
+        v_norm = normalize_json_for_schema(v)
+        k_str = str(k).strip()
+        k_clean = k_str.lower().replace("_", "").replace("-", "")
+
+        if k_clean == "x":
+            canonical_k = "x"
+            if isinstance(v_norm, float):
+                v_norm = round(v_norm)
+        elif k_clean == "y":
+            canonical_k = "y"
+            if isinstance(v_norm, float):
+                v_norm = round(v_norm)
+        elif k_clean in ("startpoint", "from", "start"):
+            canonical_k = "start_point"
+        elif k_clean in ("endpoint", "to", "end"):
+            canonical_k = "end_point"
+        elif k_clean in ("challengeprompt", "prompt", "text"):
+            canonical_k = "challenge_prompt"
+        elif k_clean in ("points", "point", "coordinates", "coords"):
+            canonical_k = "points"
+        elif k_clean in ("paths", "path"):
+            canonical_k = "paths"
+        else:
+            canonical_k = k_str
+        normalized[canonical_k] = v_norm
+
+    if "points" in normalized and "challenge_prompt" not in normalized:
+        normalized["challenge_prompt"] = ""
+    if "paths" in normalized and "challenge_prompt" not in normalized:
+        normalized["challenge_prompt"] = ""
+    return normalized
+
+
+def extract_json_from_response(response_text: str, response_schema=None):
+    """
+    从模型响应中提取 JSON（支持多种格式），并在有 schema 时做健壮的字段与类型容错
+    """
+    if not response_text:
+        return None
+
+    raw_candidates = []
+    # 1. 提取 ```json 代码块
+    json_match = re.search(r'```json\s*([\s\S]*?)```', response_text)
+    if json_match:
+        raw_candidates.append(json_match.group(1).strip())
+
+    # 2. 提取 ``` 代码块（无语言标记）
+    code_match = re.search(r'```\s*([\s\S]*?)```', response_text)
+    if code_match:
+        raw_candidates.append(code_match.group(1).strip())
+
+    # 3. 直接解析整个响应
+    raw_candidates.append(response_text.strip())
+
+    # 4. 提取 { } 范围内的内容
+    brace_match = re.search(r'\{[\s\S]*\}', response_text)
+    if brace_match:
+        raw_candidates.append(brace_match.group(0))
+
+    parsed_data = None
+    for cand in raw_candidates:
+        if not cand:
+            continue
+        try:
+            parsed_data = json.loads(cand)
+            break
+        except (json.JSONDecodeError, Exception):
+            continue
+
+    if parsed_data is None:
+        return None
+
+    if not response_schema:
+        return parsed_data
+
+    # 尝试直接解析
+    try:
+        return response_schema(**parsed_data)
+    except Exception as e:
+        logger.debug(f"直接解析 schema 失败，尝试规范化字段名: {e}")
+
+    # 容错归一化解析（处理 X/Y 大小写、驼峰、浮点坐标等）
+    try:
+        normalized = normalize_json_for_schema(parsed_data)
+        return response_schema(**normalized)
+        schema_fields = getattr(response_schema, "model_fields", None) or getattr(response_schema, "__fields__", {})
+        if isinstance(schema_fields, dict):
+            if "points" in schema_fields and "points" not in normalized:
+                normalized["points"] = []
+            if "paths" in schema_fields and "paths" not in normalized:
+                normalized["paths"] = []
+            filtered = {k: v for k, v in normalized.items() if k in schema_fields}
+        else:
+            filtered = normalized
+        res = response_schema(**filtered)
+        if "paths" in normalized and not hasattr(res, "paths"):
+            object.__setattr__(res, "paths", normalized["paths"])
+        if "points" in normalized and not hasattr(res, "points"):
+            object.__setattr__(res, "points", normalized["points"])
+        return res
+    except Exception as e:
+        logger.warning(f"⚠️ 结构化输出解析失败: {e}, 原始内容: {parsed_data}")
+        return None
+
 
 # ==========================================
 # OpenAI 兼容 API 补丁
@@ -485,62 +603,7 @@ def _apply_openai_compatible_patch():
         # ==========================================
         # 辅助函数：从响应文本中提取 JSON
         # ==========================================
-        def _extract_json_from_response(response_text: str, response_schema=None):
-            """
-            从模型响应中提取 JSON（支持多种格式）
-
-            尝试顺序：
-            1. 直接解析整个响应
-            2. 提取 ```json 代码块
-            3. 提取 ``` 代码块
-            4. 提取 { } 范围内的内容
-            """
-            if not response_text:
-                return None
-
-            # 方法 1：直接解析
-            try:
-                json_data = json.loads(response_text.strip())
-                if response_schema:
-                    return response_schema(**json_data)
-                return json_data
-            except (json.JSONDecodeError, Exception):
-                pass
-
-            # 方法 2：提取 ```json 代码块
-            json_match = re.search(r'```json\s*([\s\S]*?)```', response_text)
-            if json_match:
-                try:
-                    json_data = json.loads(json_match.group(1).strip())
-                    if response_schema:
-                        return response_schema(**json_data)
-                    return json_data
-                except (json.JSONDecodeError, Exception):
-                    pass
-
-            # 方法 3：提取 ``` 代码块（无语言标记）
-            code_match = re.search(r'```\s*([\s\S]*?)```', response_text)
-            if code_match:
-                try:
-                    json_data = json.loads(code_match.group(1).strip())
-                    if response_schema:
-                        return response_schema(**json_data)
-                    return json_data
-                except (json.JSONDecodeError, Exception):
-                    pass
-
-            # 方法 4：提取 { } 范围内的内容
-            brace_match = re.search(r'\{[\s\S]*\}', response_text)
-            if brace_match:
-                try:
-                    json_data = json.loads(brace_match.group(0))
-                    if response_schema:
-                        return response_schema(**json_data)
-                    return json_data
-                except (json.JSONDecodeError, Exception):
-                    pass
-
-            return None
+        _extract_json_from_response = extract_json_from_response
 
         # ==========================================
         # 辅助函数：调用 OpenAI API（不使用 JSON mode）

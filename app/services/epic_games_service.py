@@ -733,41 +733,34 @@ class EpicGames:
             "button[type='submit']",
         ]
 
-        containers: list[tuple[str, Any]] = []
-        web_purchase_iframe = page.locator("#webPurchaseContainer iframe").first
-        with suppress(Exception):
-            if hasattr(web_purchase_iframe, "wait_for"):
-                await web_purchase_iframe.wait_for(state="visible", timeout=6000)
-            elif await web_purchase_iframe.is_visible(timeout=6000):
-                pass
-            containers.append(("frameLocator[#webPurchaseContainer iframe]", page.frame_locator("#webPurchaseContainer iframe")))
-
-        purchase_frames = [
-            frame
-            for frame in page.frames
-            if frame != page.main_frame and "/purchase" in frame.url.lower()
-        ]
-        other_frames = [
-            frame
-            for frame in page.frames
-            if frame != page.main_frame and frame not in purchase_frames
-        ]
-        containers.extend(
-            (f"frame[purchase:{idx}] {frame.url[:180]}", frame)
-            for idx, frame in enumerate(purchase_frames)
-        )
-        containers.append(("page", page))
-        for idx, frame in enumerate(page.frames):
-            if frame == page.main_frame or frame in purchase_frames:
-                continue
-            containers.append((f"frame[{idx}] {frame.url[:180]}", frame))
-
-        logger.info(f"🔎 扫描结账容器: {len(containers)} 个候选")
+        async def _discover_containers() -> list[tuple[str, Any]]:
+            c_list: list[tuple[str, Any]] = []
+            web_purchase_iframe = page.locator("#webPurchaseContainer iframe").first
+            with suppress(Exception):
+                if await web_purchase_iframe.is_visible(timeout=500):
+                    c_list.append(("frameLocator[#webPurchaseContainer iframe]", page.frame_locator("#webPurchaseContainer iframe")))
+            pci_frames = [
+                fr for fr in page.frames
+                if fr != page.main_frame and "payment-website-pci" in (fr.url or "").lower()
+            ]
+            purchase_frames = [
+                fr for fr in page.frames
+                if fr != page.main_frame and fr not in pci_frames and "/purchase" in (fr.url or "").lower()
+            ]
+            c_list.extend((f"pci_frame[{i}] {fr.url[:120]}", fr) for i, fr in enumerate(pci_frames))
+            c_list.extend((f"purchase_frame[{i}] {fr.url[:120]}", fr) for i, fr in enumerate(purchase_frames))
+            c_list.append(("page", page))
+            for i, fr in enumerate(page.frames):
+                if fr != page.main_frame and fr not in pci_frames and fr not in purchase_frames:
+                    c_list.append((f"other_frame[{i}] {fr.url[:120]}", fr))
+            return c_list
 
         async def _button_is_usable(btn) -> bool:
             try:
                 await btn.wait_for(state="visible", timeout=2500)
-                if await btn.is_disabled(timeout=1000):
+                if not await _await_with_cleanup(btn.is_visible(timeout=1000), timeout=1.5):
+                    return False
+                if await _await_with_cleanup(btn.is_disabled(timeout=500), timeout=1.0):
                     return False
                 return True
             except Exception:
@@ -790,7 +783,7 @@ class EpicGames:
         async def _find_by_actual_button_text(label: str, container: Any):
             try:
                 with suppress(Exception):
-                    await container.locator("button").first.wait_for(state="visible", timeout=6000)
+                    await container.locator("button").first.wait_for(state="visible", timeout=2000)
                 buttons = await container.locator("button").all()
             except Exception as e:
                 logger.debug(f"Button enumeration failed in {label}: {e}")
@@ -798,8 +791,8 @@ class EpicGames:
 
             for idx, btn in enumerate(buttons[:24]):
                 try:
-                    text = _normalize_button_text(await btn.text_content(timeout=1000))
-                    aria = _normalize_button_text(await btn.get_attribute("aria-label", timeout=1000))
+                    text = _normalize_button_text(await btn.text_content(timeout=500))
+                    aria = _normalize_button_text(await btn.get_attribute("aria-label", timeout=500))
                     if text not in target_button_texts and aria not in target_button_texts:
                         continue
                     if await _button_is_usable(btn):
@@ -809,7 +802,7 @@ class EpicGames:
                         )
                         return btn
                     with suppress(Exception):
-                        if not await btn.is_disabled(timeout=1000):
+                        if not await btn.is_disabled(timeout=500):
                             logger.warning(
                                 f"⚠️ 结账按钮可枚举但 visible 检查不稳定，仍尝试点击: "
                                 f"text={text!r} aria={aria!r} | 容器: {label} | button[{idx}]"
@@ -819,59 +812,55 @@ class EpicGames:
                     logger.debug(f"Button enumeration item failed in {label}: {e}")
             return None
 
-        async def _describe_buttons(label: str, container: Any):
-            try:
-                buttons = await container.locator("button").all()
-                logger.warning(f"🔍 {label} 按钮数量: {len(buttons)}")
-                for i, btn in enumerate(buttons[:12]):
+        # 最多等待 15 秒供结账容器与按钮渲染就绪
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            containers = await _discover_containers()
+            for label, container in containers:
+                # 1. 枚举所有按钮直接比对文本（最准确、毫秒级）
+                btn = await _find_by_actual_button_text(label, container)
+                if btn is not None:
+                    return container, btn
+
+                # 2. CSS 选择器与文本匹配
+                for selector in css_selectors:
                     try:
-                        text = (await btn.text_content(timeout=1000) or "").strip()
-                        aria = await btn.get_attribute("aria-label", timeout=1000)
-                        testid = await btn.get_attribute("data-testid", timeout=1000)
-                        disabled = await btn.is_disabled(timeout=1000)
-                        logger.warning(
-                            f"🔍 {label} button[{i}]: text={text!r}, aria={aria!r}, "
-                            f"testid={testid!r}, disabled={disabled}"
-                        )
-                    except Exception as e:
-                        logger.warning(f"🔍 {label} button[{i}] inspect failed: {e}")
-            except Exception as e:
-                logger.warning(f"🔍 {label} list buttons failed: {e}")
+                        btn = container.locator(selector).first
+                        if await _button_is_usable(btn):
+                            btn_text = (await btn.text_content(timeout=500) or "").strip()
+                            logger.info(f"✅ 找到结账按钮: {btn_text!r} | 容器: {label} | 选择器: {selector}")
+                            return container, btn
+                    except Exception:
+                        pass
 
-        for label, container in containers:
-            logger.info(f"🔎 检查结账容器: {label}")
+                for text_val in button_texts:
+                    try:
+                        btn = container.locator("button", has_text=text_val).first
+                        if await _button_is_usable(btn):
+                            btn_text = (await btn.text_content(timeout=500) or "").strip()
+                            logger.info(f"✅ 找到结账按钮(文本匹配): {btn_text!r} | 容器: {label}")
+                            return container, btn
+                    except Exception:
+                        pass
 
-            btn = await _find_by_actual_button_text(label, container)
-            if btn is not None:
-                return container, btn
-
-            for text_value in button_texts:
-                try:
-                    btn = container.locator("button", has_text=text_value).first
-                    if await _button_is_usable(btn):
-                        btn_text = (await btn.text_content(timeout=1000) or "").strip()
-                        logger.info(f"✅ 找到结账按钮: {btn_text!r} | 容器: {label} | 文本: {text_value}")
-                        return container, btn
-                except Exception as e:
-                    logger.debug(f"Button text {text_value!r} failed in {label}: {e}")
-
-            for selector in css_selectors:
-                try:
-                    btn = container.locator(selector).first
-                    if await _button_is_usable(btn):
-                        btn_text = (await btn.text_content(timeout=1000) or "").strip()
-                        logger.info(f"✅ 找到结账按钮: {btn_text!r} | 容器: {label} | 选择器: {selector}")
-                        return container, btn
-                except Exception as e:
-                    logger.debug(f"Button selector {selector!r} failed in {label}: {e}")
+            await asyncio.sleep(1.0)
 
         logger.warning("Primary buttons not found. Debugging checkout containers...")
+        containers = await _discover_containers()
         for label, container in containers:
             await _describe_buttons(label, container)
             retry_btn = await _find_by_actual_button_text(label, container)
             if retry_btn is not None:
                 logger.info(f"✅ 调试枚举后找到结账按钮 | 容器: {label}")
                 return container, retry_btn
+            try:
+                buttons = await container.locator("button").all()
+                logger.warning(f"🔍 {label} 按钮数量: {len(buttons)}")
+                for i, btn in enumerate(buttons[:8]):
+                    text = (await btn.text_content(timeout=500) or "").strip()
+                    logger.warning(f"🔍 {label} button[{i}]: text={text!r}")
+            except Exception:
+                pass
 
         await EpicGames._save_checkout_debug(page, "button_not_found")
 
@@ -1355,23 +1344,15 @@ class EpicGames:
 
     @staticmethod
     async def _click_checkout_cta(container: Any, button: Any) -> None:
-        """结账 CTA 只执行一次普通点击，失败时执行一次同步 JS fallback。"""
-        try:
-            await _await_with_cleanup(
-                button.click(timeout=10000, no_wait_after=True), timeout=11
-            )
-            logger.info("结账 CTA 常规点击完成")
-            return
-        except Exception as click_error:
-            logger.warning(f"⚠️ 结账 CTA 常规点击失败，尝试 fallback click: {click_error}")
-
+        """结账 CTA：普通点击 + 同步完整鼠标指针事件双重派发，确保穿透 React 事件系统。"""
+        # 1. 尝试使用 evaluate 派发原生完整指针事件链
         try:
             clicked = await _await_with_cleanup(
                 button.evaluate(
-                    """(button) => {
-                        if (button.disabled) return false;
-                        button.scrollIntoView({block: 'center', inline: 'center'});
-                        const rect = button.getBoundingClientRect();
+                    """(btn) => {
+                        if (btn.disabled) return false;
+                        btn.scrollIntoView({block: 'center', inline: 'center'});
+                        const rect = btn.getBoundingClientRect();
                         const init = {
                             bubbles: true,
                             cancelable: true,
@@ -1379,44 +1360,80 @@ class EpicGames:
                             clientY: rect.top + rect.height / 2,
                         };
                         for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-                            button.dispatchEvent(new MouseEvent(type, init));
+                            btn.dispatchEvent(new MouseEvent(type, init));
                         }
-                        button.click();
+                        btn.click();
                         return true;
                     }"""
                 ),
-                timeout=6,
+                timeout=5,
             )
             if clicked:
-                _metric_inc("click_fallback_total")
-                logger.info("结账 CTA fallback click 完成")
-                return
-            raise RuntimeError("fallback click 未命中")
-        except Exception as fallback_error:
-            raise RuntimeError(
-                f"checkout cta fallback click failed: {fallback_error}"
-            ) from fallback_error
+                logger.info("结账 CTA DOM 完整事件链派发成功")
+        except Exception as eval_err:
+            logger.debug(f"结账 CTA DOM 事件派发跳过: {eval_err}")
+
+        # 2. 结合 Playwright 真实光标物理点击（force=True 绕过遮罩检测，避免被透明容器拦截卡死 8 秒）
+        try:
+            await _await_with_cleanup(
+                button.click(timeout=3000, force=True, no_wait_after=True), timeout=4
+            )
+            logger.info("结账 CTA 常规物理点击完成")
+        except Exception as click_error:
+            logger.warning(f"⚠️ 结账 CTA 物理点击异常: {click_error}")
 
     @staticmethod
-    async def _has_visible_hcaptcha_challenge(page: Page, timeout_ms: int = 10000) -> bool:
+    async def _has_visible_hcaptcha_challenge(page: Page, timeout_ms: int = 4000) -> bool:
         """Only invoke the solver when Epic actually renders a visual challenge."""
         deadline = time.monotonic() + timeout_ms / 1000
         while time.monotonic() < deadline:
-            for frame in page.frames:
-                url = frame.url or ""
-                # 必须是 challenge 类型的专用 frame
+            frames = getattr(page, "frames", [])
+
+            # 1. 优先检查 challenge frame 内部组件
+            for frame in frames:
+                url = (getattr(frame, "url", None) or "").lower()
                 if "hcaptcha.com" not in url or "frame=challenge" not in url:
                     continue
                 with suppress(Exception):
+                    # 关键：必须同时验证 frame 本身在宿主页面中是否可见且在有效视口内，
+                    # 避免挑战通过后由于 iframe 内部 DOM 未卸载但宿主已将其隐藏（如 top: -9999px）而产生假阳性！
+                    try:
+                        frame_el = await frame.frame_element()
+                        if not frame_el or not await frame_el.is_visible(timeout=200):
+                            continue
+                        f_box = await frame_el.bounding_box()
+                        if not f_box or f_box["width"] < 100 or f_box["height"] < 100 or f_box["y"] < -50 or f_box["x"] < -50:
+                            continue
+                    except Exception:
+                        continue
+
                     modal = frame.locator(
                         "div.challenge-view, div.interface-challenge, div.challenge-container, div.challenge-modal, div.button-submit, [aria-label*='Verify']"
                     ).first
-                    if await _await_with_cleanup(modal.is_visible(timeout=1500), timeout=2):
+                    if await _await_with_cleanup(modal.is_visible(timeout=500), timeout=1.0):
                         box = await modal.bounding_box()
                         if box and box["width"] > 100 and box["height"] > 100:
                             logger.info(f"✅ 检测到可见 hCaptcha 挑战组件(box={box}): {url[:80]}")
                             return True
-            await asyncio.sleep(0.5)
+
+            # 2. 检查父级 DOM 中可见的 Talon / hCaptcha iframe 容器
+            main_fr = getattr(page, "main_frame", None)
+            all_containers = [c for c in [page] + frames if hasattr(c, "locator") and c != main_fr]
+            for c in all_containers:
+                with suppress(Exception):
+                    chal_iframe = c.locator(
+                        "iframe[title*='hCaptcha challenge'], "
+                        "iframe[src*='frame=challenge'], "
+                        "#h_captcha_challenge_checkout_free_prod iframe, "
+                        "#talon_container_checkout_free_prod iframe"
+                    ).first
+                    if chal_iframe and hasattr(chal_iframe, "is_visible") and await _await_with_cleanup(chal_iframe.is_visible(timeout=300), timeout=1.0):
+                        box = await chal_iframe.bounding_box()
+                        if box and box["width"] > 100 and box["height"] > 100 and box["y"] >= -50 and box["x"] >= -50:
+                            logger.info(f"✅ 检测到可见 Talon/hCaptcha 挑战容器(box={box})")
+                            return True
+
+            await asyncio.sleep(0.3)
         return False
 
     @staticmethod
@@ -1451,32 +1468,37 @@ class EpicGames:
 
     @staticmethod
     async def _is_checkout_loading(page: Page, container: Any = None) -> bool:
-        """检查结账界面是否正处于 Loading / Spinner 订单处理状态。"""
+        """检查结账界面是否正处于真正的订单提交 Loading / 全屏遮罩状态。
+        
+        注意：
+        1. 严禁包含封面图片区域的 spinner (如 div.css-kp23du 或商品卡片内的 svg)；
+        2. 仅检测结账按钮自身的 loading 态或订单提交全屏遮罩；
+        3. 严禁检测商详页 main_frame。
+        """
         selectors = [
-            "div.css-kp23du",
-            "svg[aria-label='loading']",
-            "svg[role='progressbar']",
-            ".eds_300_1esthdc1",
-            ".eds_300_1rzlrua0",
+            ".payment-loading-overlay",
+            "[data-testid='purchase-loading']",
+            "div[role='dialog'] svg[role='progressbar']",
+            "button[disabled] svg[role='progressbar']",
+            "button[disabled] .eds-button__spinner",
         ]
-        for sel in selectors:
-            try:
-                if container and hasattr(container, "locator"):
-                    if await container.locator(sel).first.is_visible(timeout=150):
+        # 1. 如果指定了结账容器（purchase_frame），只在该容器内检测
+        if container and hasattr(container, "locator"):
+            for sel in selectors:
+                with suppress(Exception):
+                    loc = container.locator(sel).first
+                    if await loc.is_visible(timeout=150):
                         return True
-            except Exception:
-                pass
-            try:
-                if await page.locator(sel).first.is_visible(timeout=150):
-                    return True
-            except Exception:
-                pass
-            for fr in page.frames:
-                try:
-                    if fr != page.main_frame and await fr.locator(sel).first.is_visible(timeout=100):
+            return False
+
+        # 2. 如果未指定容器，仅在非 main_frame 的结账 frame 中检测，彻底排除商详页主 frame
+        for fr in getattr(page, "frames", []):
+            if fr == getattr(page, "main_frame", None):
+                continue
+            for sel in selectors:
+                with suppress(Exception):
+                    if await fr.locator(sel).first.is_visible(timeout=100):
                         return True
-                except Exception:
-                    pass
         return False
 
     async def _confirm_checkout_success(
@@ -1516,6 +1538,8 @@ class EpicGames:
         interval_ms: int = 3000,
         allow_page_reload: bool = False,
         container: Any = None,
+        agent: Any = None,
+        challenge_context: dict | None = None,
     ) -> bool:
         """Poll Epic's durable state after checkout/captcha UI becomes unreliable."""
         deadline = time.monotonic() + timeout_ms / 1000
@@ -1526,7 +1550,7 @@ class EpicGames:
                 logger.warning("⚠️ 检测到结账被 Cloudflare / Talon 安全风控拦截，立即中断并触发节点轮换")
                 raise CloudflareBlockedException("Checkout blocked by Epic security challenge (Talon / Cloudflare)")
 
-            # 每隔 2 次复核允许查一次订单历史，加速确认
+            # 1. 优先确认订单入库（每隔 2 次允许查订单历史，第 1 次也先查页面状态）
             allow_order_history = (attempt % 2 == 0)
             if await self._confirm_checkout_success(
                 page,
@@ -1537,10 +1561,45 @@ class EpicGames:
             ):
                 return True
 
+            # 2. 若等待期间出现可见 hCaptcha 挑战，介入识别，防止被遮罩阻塞超时
+            if agent and await self._has_visible_hcaptcha_challenge(page, timeout_ms=300):
+                logger.info(f"🧩 等待入库复核期间 (第 {attempt} 次) 检测到可见 hCaptcha 挑战，立即介入识别...")
+                try:
+                    signal = await agent.wait_for_challenge()
+                    deadline = max(deadline, time.monotonic() + 20.0)
+                    if signal == ChallengeSignal.SUCCESS:
+                        logger.info("✅ 弹出的 hCaptcha 挑战成功通过，等待订单后台同步...")
+                        deadline = max(deadline, time.monotonic() + 25.0)
+                        if challenge_context is not None:
+                            challenge_context["error"] = None
+                        # 验证码通过后 Epic 自动发起提交，绝不二次点击 CTA 导致重复风控；立即核验订单入库
+                        await asyncio.sleep(1.0)
+                        if await self._confirm_checkout_success(
+                            page,
+                            product_url,
+                            namespace,
+                            check_order_history=True,
+                            allow_page_reload=False,
+                        ):
+                            logger.success("🎉 验证码通过后立即确认入库成功！")
+                            return True
+                except Exception as ce:
+                    logger.warning(f"⚠️ 等待入库期间处理验证码异常: {ce}")
+
             is_loading = await self._is_checkout_loading(page, container)
             remaining = max(0, int(deadline - time.monotonic()))
             load_tag = " [⏳ 处理中 Spinner 激活]" if is_loading else ""
             logger.info(f"🔁 等待入库确认: 第 {attempt} 次复核，剩余约 {remaining}s{load_tag}")
+
+            # 如果连续 3 次（约 9s）未确认成功，且当前无可见验证码遮挡，结账按钮依然可见且未禁用，执行一次补点提交
+            if container and attempt == 3:
+                if not await self._has_visible_hcaptcha_challenge(page, timeout_ms=200):
+                    with suppress(Exception):
+                        retry_btn = container.locator("button:has-text('Add to library'), button:has-text('Place Order')").first
+                        if await retry_btn.is_visible(timeout=200) and not await retry_btn.is_disabled(timeout=200):
+                            logger.info("🔄 复核期间结账按钮仍可见可用且无验证码遮挡，执行补点提交...")
+                            await EpicGames._click_checkout_cta(container, retry_btn)
+
             await asyncio.sleep(interval_ms / 1000)
 
         if await self._is_cloudflare_challenge(page):
@@ -1614,11 +1673,20 @@ class EpicGames:
                                 label_text = (await parent.text_content(timeout=500) or "").strip()
                             logger.info(f"    复选框[{i}]: visible={visible} checked={checked} text={label_text!r}")
 
+            # 等待初始页面 Loading Spinner 消失（最长 8 秒），确保 order-preview 和 Talon 初始化完成
+            with suppress(Exception):
+                spinner = wpc.locator("div.css-kp23du, svg[aria-label='loading'], svg[role='progressbar']").first
+                if await spinner.is_visible(timeout=300):
+                    logger.info("⏳ 等待结账初始加载 Spinner 消失...")
+                    await spinner.wait_for(state="hidden", timeout=8000)
+
             async with EpicGames._network_probe(page, "checkout_cta"):
                 logger.debug(f"点击支付按钮: {await payment_btn.text_content()}")
+                logger.info(f"点击支付按钮: {await payment_btn.text_content()}")
                 await self._click_checkout_cta(wpc, payment_btn)
 
             await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
             with suppress(Exception):
                 safe_title = re.sub(r"[^a-zA-Z0-9_.-]+", "_", product_url.split("/")[-1])
                 await page.screenshot(path=str(RUNTIME_DIR.joinpath(f"checkout_debug_post_{safe_title}.png")))
@@ -1636,6 +1704,7 @@ class EpicGames:
             # _click_checkout_cta 用 no_wait_after=True，"常规点击完成"只表示事件已派发，
             # 不代表 Epic 受理了订单。实测成功与失败运行在点击段的日志逐字相同，
             # 无法区分"点击生效"与"点击被吞"。这里记录点击后 2s 的按钮与页面状态；
+            # 无法区分"点击生效"与"点击被吞"。这里记录点击后 1.5s 的按钮与页面状态；
             # 抛异常（元素已脱离）本身也是有效信号，说明 iframe 确实发生了变更。
             try:
                 post_text = (await payment_btn.text_content(timeout=1000) or "").strip()
@@ -1648,91 +1717,115 @@ class EpicGames:
                     f"支付点击后: 按钮已脱离 ({type(probe_err).__name__}) url={page.url}"
                 )
 
-            # 大多数免费订单在点击后可直接完成，先用后台请求确认，避免无条件进入验证码库。
-            if await self._wait_for_checkout_confirmation(
-                page,
-                product_url,
-                namespace,
-                timeout_ms=40000,
-                interval_ms=3000,
-                allow_page_reload=False,
-                container=wpc,
+            # 1. 点击支付后先快速检查一次：如果立即入库成功，直接返回
+            if await self._confirm_checkout_success(
+                page, product_url, namespace, allow_page_reload=False
             ):
                 return True
 
-            if await self._has_visible_hcaptcha_challenge(page):
-                try:
-                    logger.info("检测到可见 hCaptcha 挑战，启动验证码识别")
-                    if agent._captcha_payload_queue.empty():
-                        logger.info("hCaptcha payload 尚未捕获，刷新挑战后重新获取")
-                        await agent.robotic_arm.refresh_challenge()
-                        await asyncio.sleep(1.5)
-                    signal = await agent.wait_for_challenge()
-                    if signal != ChallengeSignal.SUCCESS:
-                        raise RuntimeError(f"hcaptcha challenge returned {signal}")
-                except Exception as e:
-                    challenge_error = e
-                    logger.warning(f"⚠️ 验证码流程未确认成功: {e}")
-            else:
-                logger.info("未出现可见 hCaptcha 挑战，继续等待 Epic 入库结果")
+            max_checkout_rounds = 3
+            for round_idx in range(1, max_checkout_rounds + 1):
+                logger.info(f"🔄 结账交互第 {round_idx}/{max_checkout_rounds} 轮...")
 
-            try:
-                if not await payment_btn.is_visible():
-                    if await self._confirm_checkout_success(
-                        page, product_url, namespace, allow_page_reload=False
-                    ):
-                        return True
-                    logger.warning("⚠️ 支付按钮已消失，但入库状态未确认")
-            except Exception:
+                # 1. 快速检查是否已入库成功
                 if await self._confirm_checkout_success(
                     page, product_url, namespace, allow_page_reload=False
                 ):
                     return True
-                logger.warning("⚠️ 结账 iframe 已关闭，但入库状态未确认")
 
-            if challenge_error:
-                if await self._wait_for_checkout_confirmation(
-                    page,
-                    product_url,
-                    namespace,
-                    timeout_ms=25000,
-                    allow_page_reload=True,
-                    container=wpc,
-                ):
-                    return True
-                logger.error(f"❌ 即时结账无法确认，验证码异常: {challenge_error}")
-                raise RuntimeError(f"captcha checkout verification failed: {challenge_error}")
+                # 2. 优先检查是否已触发验证码
+                has_captcha = False
+                if hasattr(agent, "_captcha_payload_queue") and not agent._captcha_payload_queue.empty():
+                    has_captcha = True
+                elif await self._has_visible_hcaptcha_challenge(page, timeout_ms=1500):
+                    has_captcha = True
 
-            if challenge_error is None:
-                if await self._is_cloudflare_challenge(page):
-                    raise CloudflareBlockedException("Checkout blocked by Epic security challenge (Talon / Cloudflare)")
+                if has_captcha:
+                    try:
+                        logger.info(f"🧩 检测到可见 hCaptcha 挑战 (第 {round_idx} 轮)，启动验证码识别")
+                        signal = await agent.wait_for_challenge()
+                        if signal != ChallengeSignal.SUCCESS:
+                            raise RuntimeError(f"hcaptcha challenge returned {signal}")
+                        challenge_error = None
+                        logger.info("✅ 验证码挑战成功通过，等待弹窗淡出闭合...")
+                        fade_deadline = time.monotonic() + 8.0
+                        while time.monotonic() < fade_deadline:
+                            if not await self._has_visible_hcaptcha_challenge(page, timeout_ms=500):
+                                logger.info("✅ hCaptcha 挑战弹窗已闭合")
+                                break
+                            await asyncio.sleep(0.5)
+                    except Exception as e:
+                        challenge_error = e
+                        logger.warning(f"⚠️ 验证码流程未确认成功: {e}")
 
-                # 仅在未处于 Loading 且按钮未被 disable 时才尝试补点
-                is_loading = await self._is_checkout_loading(page, wpc)
+                    if await self._confirm_checkout_success(
+                        page, product_url, namespace, allow_page_reload=False
+                    ):
+                        return True
+
+                # 3. 重新探测最新结账容器与按钮
+                with suppress(Exception):
+                    latest_wpc, latest_btn = await self._active_purchase_container(page, wait_for_surface=False)
+                    if latest_wpc is not None and latest_btn is not None:
+                        wpc, payment_btn = latest_wpc, latest_btn
+
+                btn_visible = False
                 btn_disabled = True
                 with suppress(Exception):
-                    await self._click_checkout_cta(wpc, payment_btn)
-                    await asyncio.sleep(2)
-                    btn_disabled = await payment_btn.is_disabled()
+                    btn_visible = await payment_btn.is_visible(timeout=500)
+                    if btn_visible:
+                        btn_disabled = await payment_btn.is_disabled(timeout=500)
 
-                if is_loading or btn_disabled:
-                    logger.info("⏳ 结账界面仍在 Loading 处理或按钮已禁用，跳过重复点击，继续等待入库...")
-                else:
-                    with suppress(Exception):
-                        logger.info("⚡ 补试点击结账 CTA...")
-                        await self._click_checkout_cta(wpc, payment_btn)
-                        await asyncio.sleep(2)
+                # 若按钮可用且无可见验证码遮罩阻挡，进行提交
+                if btn_visible and not btn_disabled:
+                    if not await self._has_visible_hcaptcha_challenge(page, timeout_ms=300):
+                        logger.info(f"⚡ 结账按钮可用，立即提交结账 CTA (第 {round_idx} 轮)...")
+                        async with EpicGames._network_probe(page, f"checkout_cta_round_{round_idx}"):
+                            with suppress(Exception):
+                                await self._click_checkout_cta(wpc, payment_btn)
+                        await asyncio.sleep(2.0)
+                elif not btn_visible:
+                    if await self._confirm_checkout_success(
+                        page, product_url, namespace, allow_page_reload=False
+                    ):
+                        return True
+                    logger.info("ℹ️ 结账按钮不可见，可能已提交进入结算或已关闭")
 
+                # 4. 短暂观察入库结果或等待可能弹出的新验证码
+                sub_deadline = time.monotonic() + 6.0
+                while time.monotonic() < sub_deadline:
+                    if await self._confirm_checkout_success(
+                        page, product_url, namespace, allow_page_reload=False
+                    ):
+                        return True
+                    if await self._has_visible_hcaptcha_challenge(page, timeout_ms=300):
+                        logger.info("🔍 检测到新弹出的验证码，进入下一轮处理...")
+                        break
+                    await asyncio.sleep(1.5)
+
+            # 统一执行持久化入库复核（放宽至 35s，允许必要时刷新商详页验证，并传入 agent 实时拦截弹出的验证码）
+            challenge_context = {"error": challenge_error}
             if await self._wait_for_checkout_confirmation(
                 page,
                 product_url,
                 namespace,
-                timeout_ms=30000,
-                interval_ms=3000,
+                timeout_ms=35000,
+                interval_ms=2500,
                 allow_page_reload=True,
                 container=wpc,
+                agent=agent,
+                challenge_context=challenge_context,
             ):
                 return True
+
+            challenge_error = challenge_context.get("error")
+            # 若此时弹窗实际上已经闭合且不存在，不误报为验证码错误
+            if not await self._has_visible_hcaptcha_challenge(page, timeout_ms=500):
+                challenge_error = None
+
+            if challenge_error:
+                logger.error(f"❌ 即时结账无法确认，验证码异常: {challenge_error}")
+                raise RuntimeError(f"captcha checkout verification failed: {challenge_error}")
 
         except Exception as err:
             if isinstance(err, (PageNavigationTimeout, CloudflareBlockedException)):
