@@ -848,7 +848,6 @@ class EpicGames:
         logger.warning("Primary buttons not found. Debugging checkout containers...")
         containers = await _discover_containers()
         for label, container in containers:
-            await _describe_buttons(label, container)
             retry_btn = await _find_by_actual_button_text(label, container)
             if retry_btn is not None:
                 logger.info(f"✅ 调试枚举后找到结账按钮 | 容器: {label}")

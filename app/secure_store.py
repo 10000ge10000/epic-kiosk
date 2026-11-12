@@ -8,6 +8,7 @@ import secrets
 from contextlib import suppress
 import sqlite3
 import uuid
+from typing import Any
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -374,6 +375,11 @@ def update_task(
         values.append(utc_now())
     values.append(run_id)
     with connect(db_path) as conn:
+        # succeeded 是最终结果：任务收尾阶段的异常不能再把它改写成失败。
+        if state in {"failed", "manual_required"}:
+            current = conn.execute("SELECT state FROM task_runs WHERE run_id=?", (run_id,)).fetchone()
+            if current and current["state"] == "succeeded":
+                return
         cursor = conn.execute(f"UPDATE task_runs SET {', '.join(fields)} WHERE run_id=?", values)
         if cursor.rowcount != 1:
             raise KeyError("Task does not exist")
@@ -602,6 +608,42 @@ def create_cycle_assignments(
     return created
 
 
+# 账号侧问题：重试不会好转，只会继续消耗账号信誉，等人工处理后再提交。
+NON_RETRIABLE_CYCLE_ERRORS = {
+    "invalid_credentials",
+    "two_factor_required",
+    "account_locked",
+    "eula_failed",
+    "captcha_manual_required",
+}
+# 基础设施与调度原因造成的失败，与账号无关，不计入尝试次数。
+UNCOUNTED_CYCLE_ERRORS = {"proxy_unavailable", "cycle_obsolete", "task_context_unavailable"}
+CYCLE_MAX_ATTEMPTS = 6
+
+
+def cycle_retry_cooldown(attempts: int, base_seconds: int) -> int:
+    """前 2 次用基础冷却，之后每 2 次翻倍：4h、4h、8h、8h、16h。"""
+    return base_seconds * (2 ** (max(attempts - 1, 0) // 2))
+
+
+def cycle_progress(db_path: str) -> dict[str, int] | None:
+    with connect(db_path) as conn:
+        active = conn.execute(
+            "SELECT cycle_id FROM promotion_state WHERE singleton_id=1"
+        ).fetchone()
+        if not active:
+            return None
+        total = conn.execute(
+            "SELECT COUNT(*) FROM claim_cycle_assignments WHERE cycle_id=?",
+            (active["cycle_id"],),
+        ).fetchone()[0]
+        done = conn.execute(
+            "SELECT COUNT(*) FROM claim_cycle_completions WHERE cycle_id=?",
+            (active["cycle_id"],),
+        ).fetchone()[0]
+    return {"done": int(done), "total": int(total)}
+
+
 def retry_uncompleted_cycle_assignments(
     db_path: str,
     cycle_id: str,
@@ -632,7 +674,14 @@ def retry_uncompleted_cycle_assignments(
 
         rows = conn.execute(
             """
-            SELECT a.email, s.run_id, tr.updated_at
+            SELECT a.email, s.run_id, tr.updated_at, tr.error_type,
+                   (
+                       SELECT COUNT(*) FROM task_runs past
+                       WHERE past.email=a.email
+                         AND json_extract(past.retry_data, '$.cycle_id')=?
+                         AND past.state IN ('failed', 'manual_required')
+                         AND COALESCE(past.error_type, '') NOT IN ({uncounted})
+                   ) AS attempts
             FROM accounts a
             JOIN claim_cycle_assignments s ON s.email=a.email AND s.cycle_id=?
             LEFT JOIN claim_cycle_completions c ON c.email=a.email AND c.cycle_id=?
@@ -641,15 +690,21 @@ def retry_uncompleted_cycle_assignments(
               AND c.email IS NULL
               AND tr.state IN ('failed', 'manual_required')
             ORDER BY tr.updated_at ASC, a.email ASC
-            """,
-            (cycle_id, cycle_id),
+            """.format(uncounted=",".join("?" for _ in UNCOUNTED_CYCLE_ERRORS)),
+            (cycle_id, *sorted(UNCOUNTED_CYCLE_ERRORS), cycle_id, cycle_id),
         ).fetchall()
 
         eligible_rows = []
         for row in rows:
+            if row["error_type"] in NON_RETRIABLE_CYCLE_ERRORS:
+                continue
+            attempts = int(row["attempts"])
+            if attempts >= CYCLE_MAX_ATTEMPTS:
+                continue
+            cooldown = cycle_retry_cooldown(attempts, min_cooldown_seconds)
             try:
                 dt = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
-                if now_ts - int(dt.timestamp()) >= min_cooldown_seconds:
+                if now_ts - int(dt.timestamp()) >= cooldown:
                     eligible_rows.append(row)
             except Exception:
                 eligible_rows.append(row)

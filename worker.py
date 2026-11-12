@@ -15,6 +15,7 @@ import queue
 import threading
 import hashlib
 from contextlib import suppress
+from pathlib import Path
 
 from app.secure_store import (
     CredentialCipher,
@@ -451,11 +452,19 @@ class ProxyReadinessResult(tuple):
         return self[1]
 
 
+# 逐 IP 独立过期。此前是一个共享 set，每次写入都给整个 set 续期，
+# 只要持续有新写入，任何 IP 都不会被放出来。
+BLOCKED_EXIT_IP_PREFIX = "kiosk:blocked_exit_ip:"
+BLOCKED_EXIT_HITS_PREFIX = "kiosk:blocked_exit_hits:"
+BLOCKED_EXIT_BASE_TTL = 6 * 3600
+BLOCKED_EXIT_MAX_TTL = 24 * 3600
+
+
 def is_exit_ip_blocked(ip: str) -> bool:
     if not ip or not r:
         return False
     try:
-        return bool(r.sismember("kiosk:blocked_exit_ips", ip))
+        return bool(r.exists(f"{BLOCKED_EXIT_IP_PREFIX}{ip}"))
     except Exception:
         return False
 
@@ -465,16 +474,65 @@ def clear_blocked_exit_ips() -> None:
     if not r:
         return
     with suppress(Exception):
-        r.delete("kiosk:blocked_exit_ips")
+        keys = list(r.scan_iter(match=f"{BLOCKED_EXIT_IP_PREFIX}*", count=100))
+        keys += list(r.scan_iter(match=f"{BLOCKED_EXIT_HITS_PREFIX}*", count=100))
+        if keys:
+            r.delete(*keys)
         print("🧹 已重置出口 IP 风控黑名单")
 
 
-def mark_exit_ip_blocked(ip: str, ttl_seconds: int = 86400) -> None:
+# 代理池熔断：出口全部不可用时，继续取任务只会把重试预算烧光。
+# 连续失败达到阈值后打开熔断，主循环暂停取任务；键过期即半开，
+# worker 单线程，所以半开时天然只有 1 个任务探路，失败立刻再次打开并升级 TTL。
+PROXY_BREAKER_KEY = "breaker:proxy_pool"
+PROXY_BREAKER_FAILS_KEY = "breaker:proxy_pool:fails"
+PROXY_BREAKER_LEVEL_KEY = "breaker:proxy_pool:level"
+PROXY_BREAKER_THRESHOLD = 3
+PROXY_BREAKER_TTLS = (300, 900, 1800, 3600)
+PROXY_BREAKER_STATE_TTL = 86400
+PROXY_BREAKER_POLL_SECONDS = 5
+
+
+def proxy_breaker_open() -> bool:
+    try:
+        return bool(r.exists(PROXY_BREAKER_KEY))
+    except Exception:
+        return False
+
+
+def record_proxy_pool_failure() -> None:
+    try:
+        fails = int(r.incr(PROXY_BREAKER_FAILS_KEY))
+        r.expire(PROXY_BREAKER_FAILS_KEY, PROXY_BREAKER_STATE_TTL)
+        if fails < PROXY_BREAKER_THRESHOLD:
+            return
+        level = int(r.incr(PROXY_BREAKER_LEVEL_KEY))
+        r.expire(PROXY_BREAKER_LEVEL_KEY, PROXY_BREAKER_STATE_TTL)
+        ttl = PROXY_BREAKER_TTLS[min(level, len(PROXY_BREAKER_TTLS)) - 1]
+        r.set(PROXY_BREAKER_KEY, str(int(time.time())), ex=ttl)
+        print(f"🚧 代理池熔断打开：连续失败 {fails} 次，暂停取任务 {ttl}s")
+    except Exception as exc:
+        print(f"Proxy breaker update failed: type={type(exc).__name__}")
+
+
+def record_proxy_pool_success() -> None:
+    try:
+        if r.delete(PROXY_BREAKER_KEY, PROXY_BREAKER_FAILS_KEY, PROXY_BREAKER_LEVEL_KEY):
+            print("✅ 代理池恢复，熔断已关闭")
+    except Exception as exc:
+        print(f"Proxy breaker reset failed: type={type(exc).__name__}")
+
+
+def mark_exit_ip_blocked(ip: str) -> None:
+    """重复命中时 TTL 翻倍：6h → 12h → 24h。"""
     if not ip or not r:
         return
     try:
-        r.sadd("kiosk:blocked_exit_ips", ip)
-        r.expire("kiosk:blocked_exit_ips", ttl_seconds)
+        hits_key = f"{BLOCKED_EXIT_HITS_PREFIX}{ip}"
+        hits = int(r.incr(hits_key))
+        r.expire(hits_key, 2 * BLOCKED_EXIT_MAX_TTL)
+        ttl_seconds = min(BLOCKED_EXIT_BASE_TTL * (2 ** (hits - 1)), BLOCKED_EXIT_MAX_TTL)
+        r.set(f"{BLOCKED_EXIT_IP_PREFIX}{ip}", "1", ex=ttl_seconds)
         print(f"🛡️ 已将受风控出口 IP 加入避让黑名单 (TTL={ttl_seconds}s): {ip}")
     except Exception:
         pass
@@ -719,6 +777,8 @@ def schedule_failure_retry(task_data: dict, error_type: str, warp_index: int | N
         "checkout_failed": (3, (180, 300, 600), "结账确认失败"),
         # Cloudflare 5秒盾拦截（节点风控）：2分钟后换新端口重试
         "cloudflare_blocked": (2, (120, 600), "Cloudflare 5秒盾拦截"),
+        # 出口不可用是基础设施问题，与账号无关：长退避等它恢复，不算账号失败。
+        "proxy_unavailable": (8, (300, 600, 900, 1800, 1800, 3600, 3600, 3600), "网络代理不可用"),
     }
     if error_type not in policies:
         return False
@@ -1493,18 +1553,13 @@ def run_task(task_data):
     active_proxy_url = getattr(proxy_res, "proxy_url", "") or get_warp_proxy_url(warp_index)
 
     if not is_ready:
-        set_task_feedback(
-            task_data,
-            status="❌ 网络代理不可用",
-            result="proxy_unavailable",
-            hint="主备代理池探测与故障转移均失败，请检查代理服务",
-            state="failed",
-            error_type="proxy_unavailable",
-        )
-        print(f"Task failed: run_id={run_id} error=proxy_unavailable")
+        record_proxy_pool_failure()
+        scheduled = schedule_failure_retry(task_data, "proxy_unavailable", warp_index)
+        print(f"Task deferred={scheduled}: run_id={run_id} error=proxy_unavailable")
         with suppress(Exception):
             r.delete("active_task:info")
         return
+    record_proxy_pool_success()
 
     env = os.environ.copy()
     env["EPIC_EMAIL"] = email
@@ -1784,8 +1839,8 @@ def run_task(task_data):
         # 不含它，于是直接落 manual_required，游戏永久丢失。这里补上覆盖。
         # schedule_failure_retry 对 checkout_failed 的策略是 (1, 1800)，最多一次，
         # 不会无限重试放大 WARP 负载。
+        # 这里不拉黑出口：结账失败可能是账号侧原因（如 unconfirmed），不算 IP 级证据。
         if not successful_games and failed_games and not is_fatal_failure:
-            block_current_exit_ip(warp_index)
             retry_task = dict(task_data)
             retry_task["retry_data"] = dict(task_data.get("retry_data", {}))
             retry_task["retry_data"]["target_games"] = failed_games
@@ -1954,7 +2009,12 @@ def run_task(task_data):
             terminate_process_group(process)
         cleanup_residual_browser_processes()
         reap_child_processes()
-        clean_tmp_runtime_artifacts()
+        # 清理失败不能影响任务结果：这里抛异常会被 main_loop 当成任务失败，
+        # 进而把已成功的任务改写成 failed。
+        try:
+            clean_tmp_runtime_artifacts()
+        except Exception as exc:
+            print(f"Runtime artifact cleanup failed: type={type(exc).__name__}")
         runtime_metrics = log_worker_runtime_health(f"after_task:{ref}")
         duration = time.monotonic() - started_at
         print(
@@ -1982,6 +2042,7 @@ def run_task(task_data):
 
 def main_loop():
     log_worker_boot_info()
+    print(f"Worker version: git_sha={os.getenv('GIT_SHA', 'unknown')} build_time={os.getenv('BUILD_TIME', 'unknown')}")
     with suppress(Exception):
         from app.secure_store import reconcile_stale_running_tasks
         reconciled = reconcile_stale_running_tasks(DB_PATH)
@@ -1995,6 +2056,10 @@ def main_loop():
             reap_child_processes()
         move_due_scheduled_tasks()
         move_due_retry_tasks()
+        if proxy_breaker_open():
+            # 只暂停取任务；到期队列照常搬运，排队的任务等熔断关闭后再跑。
+            time.sleep(PROXY_BREAKER_POLL_SECONDS)
+            continue
         try:
             task = r.blpop("task_queue", timeout=10)
         except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as exc:

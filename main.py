@@ -21,6 +21,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, field_validator
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+from app.alerts import run_alert_checks
 from app.utils import cleanup_debug_artifacts, cleanup_old_logs
 from app.secure_store import (
     CredentialCipher,
@@ -42,6 +43,7 @@ from app.secure_store import (
     read_secret,
     record_game_result,
     retry_uncompleted_cycle_assignments,
+    cycle_progress,
     safe_profile_path,
     scheduled_cycle_runs,
     set_active_promotion_cycle,
@@ -88,6 +90,10 @@ INTERNAL_API_TOKEN = read_secret("INTERNAL_API_TOKEN", "INTERNAL_API_TOKEN_FILE"
 TASK_LOCK_SECONDS = int(os.getenv("TASK_LOCK_SECONDS", "9000"))
 PUBLIC_SITE_URL = os.getenv("PUBLIC_SITE_URL", "https://epic.910501.xyz").rstrip("/")
 MAINTENANCE_MODE = os.getenv("MAINTENANCE_MODE", "false").lower() in {"1", "true", "yes", "on"}
+# 与 worker.py 的熔断键保持一致。
+PROXY_BREAKER_KEY = "breaker:proxy_pool"
+PROMOTION_ENDS_AT_KEY = "promotion:ends_at"
+CYCLE_WATCHDOG_INTERVAL_SECONDS = 300
 
 # 历史数据偏移量配置（通过环境变量设置，默认为 0）
 # 用于补偿因入库 API 失效丢失的历史记录
@@ -424,6 +430,14 @@ async def health_live():
     return {"status": "ok"}
 
 
+@app.get("/health/version")
+async def health_version():
+    return {
+        "git_sha": os.getenv("GIT_SHA", "unknown"),
+        "build_time": os.getenv("BUILD_TIME", "unknown"),
+    }
+
+
 @app.get("/health/ready")
 def health_ready():
     try:
@@ -433,6 +447,23 @@ def health_ready():
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Dependency check failed") from exc
     return {"status": "ready"}
+
+@app.get("/api/admin/health")
+def admin_health(authorization: str | None = Header(default=None)):
+    _require_internal_token(authorization)
+    endpoints = {}
+    for key in r.scan_iter(match="metrics:warp:*", count=100):
+        with suppress(ValueError, TypeError):
+            endpoints[key.rsplit(":", 1)[-1]] = json.loads(r.get(key) or "{}")
+    return {
+        **_alert_snapshot(),
+        "blocked_exit_ips": sorted(
+            key.rsplit(":", 1)[-1] for key in r.scan_iter(match="kiosk:blocked_exit_ip:*", count=100)
+        ),
+        "breaker_ttl_seconds": r.ttl(PROXY_BREAKER_KEY),
+        "endpoints": endpoints,
+    }
+
 
 @app.post("/api/deposit")
 def deposit(account: Account, request: Request):
@@ -448,6 +479,10 @@ def deposit(account: Account, request: Request):
     password = account.password
     client_ip = request.client.host
     cipher = get_cipher()
+
+    # 出口全部不可用时入队只会必败，直接告诉用户。
+    if r.exists(PROXY_BREAKER_KEY):
+        return {"status": "degraded", "msg": "⚠️ 网络出口暂时不可用，领取已暂停，请稍后再试"}
 
     # 1. 检查是否正在处理中
     if r.exists(f"task_lock:{account_ref(email)}"):
@@ -801,6 +836,9 @@ async def refresh_promotion_cycle() -> None:
                 return
 
         cycle_id, changed = set_active_promotion_cycle(DB_PATH, candidate)
+        ends_at = sorted(game["promotion_end"] for game in candidate if game.get("promotion_end"))
+        if ends_at:
+            r.set(PROMOTION_ENDS_AT_KEY, ends_at[0], ex=8 * 86400)
         obsolete = cancel_obsolete_scheduled_runs(DB_PATH, cycle_id)
         for run_id in obsolete:
             r.zrem(SCHEDULED_TASK_QUEUE, _scheduled_payload(run_id))
@@ -1225,6 +1263,52 @@ async def stop_scheduler():
 
 # --- 📊 系统状态与免费游戏 API ---
 
+def _cycle_progress_snapshot() -> dict | None:
+    progress = cycle_progress(DB_PATH)
+    if progress is None:
+        return None
+    return {**progress, "ends_at": r.get(PROMOTION_ENDS_AT_KEY)}
+
+
+def _alert_snapshot() -> dict:
+    heartbeat = r.get("worker:heartbeat")
+    with connect(DB_PATH) as conn:
+        last_success_age = conn.execute(
+            """
+            SELECT CAST((julianday('now') - julianday(MAX(finished_at))) * 86400 AS INTEGER)
+            FROM task_runs WHERE state='succeeded'
+            """
+        ).fetchone()[0]
+    return {
+        "proxy_breaker_open": bool(r.exists(PROXY_BREAKER_KEY)),
+        "heartbeat_age_seconds": (
+            max(0, int(time.time() - float(heartbeat))) if heartbeat else None
+        ),
+        "last_success_age_seconds": last_success_age,
+        "cycle_progress": _cycle_progress_snapshot(),
+    }
+
+
+async def cycle_watchdog() -> None:
+    """低噪声告警：只在状态变化时发送，见 app/alerts.py。"""
+    try:
+        snapshot = await asyncio.to_thread(_alert_snapshot)
+        await asyncio.to_thread(run_alert_checks, r, snapshot)
+    except Exception as exc:
+        print(f"Cycle watchdog failed: type={type(exc).__name__}")
+
+
+scheduler.add_job(
+    cycle_watchdog,
+    "interval",
+    seconds=CYCLE_WATCHDOG_INTERVAL_SECONDS,
+    next_run_time=datetime.now() + timedelta(minutes=2),
+    id="cycle-watchdog",
+    replace_existing=True,
+    max_instances=1,
+    coalesce=True,
+)
+
 @app.get("/api/system_stats")
 def get_system_stats():
     """
@@ -1272,6 +1356,13 @@ def get_system_stats():
         WHERE state IN ('queued', 'running', 'deferred')
         """
     ).fetchone()[0]
+    last_success_age = c.execute(
+        """
+        SELECT CAST((julianday('now') - julianday(MAX(finished_at))) * 86400 AS INTEGER)
+        FROM task_runs
+        WHERE state='succeeded'
+        """
+    ).fetchone()[0]
     conn.close()
 
     queue_length = r.llen("task_queue")
@@ -1305,6 +1396,9 @@ def get_system_stats():
         "worker_heartbeat_age_seconds": heartbeat_age,
         "warp_healthy": warp_healthy,
         "warp_total": warp_total,
+        "proxy_breaker_open": bool(r.exists(PROXY_BREAKER_KEY)),
+        "last_success_age_seconds": last_success_age,
+        "cycle_progress": _cycle_progress_snapshot(),
         "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     }
 
