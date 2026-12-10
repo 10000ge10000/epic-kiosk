@@ -11,6 +11,7 @@ import secrets
 import ipaddress
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 from contextlib import closing, suppress
 from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, Request, Header, HTTPException
@@ -84,6 +85,9 @@ DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 IMAGES_DIR = os.path.join(DATA_DIR, "images")
 os.makedirs(IMAGES_DIR, exist_ok=True)
 app.mount("/images", StaticFiles(directory=IMAGES_DIR), name="images")
+MANUAL_LOGIN_DIR = os.path.join(DATA_DIR, "manual_login")
+os.makedirs(MANUAL_LOGIN_DIR, exist_ok=True)
+app.mount("/manual_login", StaticFiles(directory=MANUAL_LOGIN_DIR), name="manual_login")
 
 DB_PATH = os.path.join(DATA_DIR, "kiosk.db")
 INTERNAL_API_TOKEN = read_secret("INTERNAL_API_TOKEN", "INTERNAL_API_TOKEN_FILE")
@@ -153,6 +157,17 @@ class Account(BaseModel):
 
 class TaskRequest(BaseModel):
     task_id: str
+
+
+class ManualLoginControl(BaseModel):
+    session_id: str
+    type: str
+    x: float | None = None
+    y: float | None = None
+    x2: float | None = None
+    y2: float | None = None
+    text: str | None = None
+    key: str | None = None
 
 class NukeRequest(BaseModel):
     email: str
@@ -280,7 +295,7 @@ async def anti_abuse_middleware(request: Request, call_next):
                 content={"status": "rate_limited", "msg": "⏳ 请求过于频繁，请稍后重试"},
             )
 
-    # 对提交任务和密码换取会话令牌的入口统一限流。
+    # 对提交任务和密码换取会话令牌的入口分别限流，避免资产查询重试误触托管任务 1 小时封禁。
     if request.url.path in {"/api/deposit", "/api/session"} and request.method == "POST":
         client_ip = request.client.host
 
@@ -293,28 +308,50 @@ async def anti_abuse_middleware(request: Request, call_next):
                 content={"status": "banned", "msg": "🚫 此 IP 因滥用已被限期封禁"}
             )
 
-        # 2. 检查是否在临时封禁中（1小时）
-        temp_ban_key = f"temp_ban:{client_ip}"
-        ban_ttl = r.ttl(temp_ban_key)
-        if ban_ttl > 0:
-            mins = ban_ttl // 60
-            return JSONResponse(
-                status_code=429,
-                content={"status": "rate_limited", "msg": f"⏳ 操作过于频繁，请 {mins} 分钟后重试"}
-            )
+        if request.url.path == "/api/session":
+            session_temp_ban_key = f"session_temp_ban:{client_ip}"
+            ban_ttl = r.ttl(session_temp_ban_key)
+            if ban_ttl > 0:
+                mins = max(1, (ban_ttl + 59) // 60)
+                return JSONResponse(
+                    status_code=429,
+                    content={"status": "rate_limited", "msg": f"⏳ 资产查询过于频繁，请 {mins} 分钟后重试"}
+                )
 
-        # 3. 限流：1分钟内最多3次
-        rate_key = f"rate:{client_ip}"
-        current_count = r.incr(rate_key)
-        if current_count == 1:
-            r.expire(rate_key, 60)
+            session_rate_key = f"session_rate:{client_ip}"
+            session_count = r.incr(session_rate_key)
+            if session_count == 1:
+                r.expire(session_rate_key, 60)
 
-        if current_count > 3:
-            r.setex(temp_ban_key, 3600, "1")  # 1小时临时封禁
-            return JSONResponse(
-                status_code=429,
-                content={"status": "rate_limited", "msg": "⏳ 操作过于频繁，请 1 小时后重试"}
-            )
+            if session_count > 15:
+                r.setex(session_temp_ban_key, 600, "1")  # 10分钟临时冷却
+                return JSONResponse(
+                    status_code=429,
+                    content={"status": "rate_limited", "msg": "⏳ 资产查询过于频繁，请 10 分钟后重试"}
+                )
+        else:
+            # 2. 检查是否在临时封禁中（1小时）
+            temp_ban_key = f"temp_ban:{client_ip}"
+            ban_ttl = r.ttl(temp_ban_key)
+            if ban_ttl > 0:
+                mins = ban_ttl // 60
+                return JSONResponse(
+                    status_code=429,
+                    content={"status": "rate_limited", "msg": f"⏳ 操作过于频繁，请 {mins} 分钟后重试"}
+                )
+
+            # 3. 限流：1分钟内最多3次
+            rate_key = f"rate:{client_ip}"
+            current_count = r.incr(rate_key)
+            if current_count == 1:
+                r.expire(rate_key, 60)
+
+            if current_count > 3:
+                r.setex(temp_ban_key, 3600, "1")  # 1小时临时封禁
+                return JSONResponse(
+                    status_code=429,
+                    content={"status": "rate_limited", "msg": "⏳ 操作过于频繁，请 1 小时后重试"}
+                )
 
     response = await call_next(request)
     return response
@@ -522,6 +559,35 @@ def deposit(account: Account, request: Request):
         "access_token": access_token,
     }
 
+@app.get("/manual-login/{session_id}", response_class=HTMLResponse)
+async def manual_login_page(request: Request, session_id: str):
+    if not r.exists(f"manual_login:owner:{session_id}"):
+        raise HTTPException(status_code=404, detail="人工登录会话不存在或已过期")
+    return templates.TemplateResponse(
+        request, "manual_login.html", {"session_id": session_id}
+    )
+
+
+@app.get("/api/manual_login/status/{session_id}")
+def manual_login_status(session_id: str):
+    raw = r.get(f"manual_login:status:{session_id}")
+    if not raw:
+        return {"status": "waiting", "msg": "等待远程浏览器启动..."}
+    with suppress(ValueError, TypeError):
+        return json.loads(raw)
+    return {"status": "waiting", "msg": "等待远程浏览器启动..."}
+
+
+@app.post("/api/manual_login/control")
+def manual_login_control(cmd: ManualLoginControl):
+    if not r.exists(f"manual_login:owner:{cmd.session_id}"):
+        raise HTTPException(status_code=404, detail="人工登录会话不存在或已过期")
+    payload = cmd.model_dump(exclude_none=True)
+    r.rpush(f"manual_login:control:{cmd.session_id}", json.dumps(payload, ensure_ascii=False))
+    r.expire(f"manual_login:control:{cmd.session_id}", 1800)
+    return {"status": "ok"}
+
+
 @app.post("/api/delete_account")
 def delete_account(authorization: str | None = Header(default=None)):
     token = _bearer_token(authorization)
@@ -554,6 +620,8 @@ def unban_ip(req: UnbanRequest, authorization: str | None = Header(default=None)
         f"perm_ban:{req.ip}",
         f"temp_ban:{req.ip}",
         f"rate:{req.ip}",
+        f"session_temp_ban:{req.ip}",
+        f"session_rate:{req.ip}",
         f"ip_accounts:{req.ip}",
     )
     return {"status": "success", "removed_keys": removed}
@@ -745,12 +813,31 @@ def save_account(
     }
 
 
+def _resolve_log_image_url(image_name: str | None) -> str:
+    """将数据库记录的封面文件名校验并编码为安全可访问的路径，缺失或非法时返回空串走前端占位图。"""
+    filename = str(image_name or "").strip()
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        return ""
+    image_path = os.path.join(IMAGES_DIR, filename)
+    if not os.path.isfile(image_path):
+        return ""
+    return f"/images/{quote(filename, safe='')}"
+
+
 @app.post("/api/session")
 def create_session(account: Account):
     cipher = get_cipher()
-    if not verify_account_password(DB_PATH, cipher, account.email, account.password):
+    try:
+        verified = verify_account_password(DB_PATH, cipher, account.email, account.password)
+    except CredentialError as exc:
+        raise HTTPException(status_code=401, detail="Invalid credentials") from exc
+    if not verified:
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    return {"status": "success", "access_token": issue_account_token(DB_PATH, account.email)}
+    return {
+        "status": "success",
+        "email": account.email,
+        "access_token": issue_account_token(DB_PATH, account.email),
+    }
 
 
 @app.post("/api/query")
@@ -767,8 +854,8 @@ def query_logs(authorization: str | None = Header(default=None)):
             "SELECT game_title, claim_time, image_url FROM logs WHERE email=? ORDER BY id DESC",
             (account["email"],),
         ).fetchall()
-    logs = [{"game": r[0], "time": r[1], "image": f"/images/{r[2]}" if r[2] else "/images/default.jpg"} for r in rows]
-    return {"status": "success", "data": logs}
+    logs = [{"game": r[0], "time": r[1], "image": _resolve_log_image_url(r[2])} for r in rows]
+    return {"status": "success", "email": account["email"], "data": logs}
 
 @app.post("/api/report_game")
 def report_game(log: GameLog, authorization: str | None = Header(default=None)):

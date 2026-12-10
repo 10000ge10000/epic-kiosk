@@ -35,6 +35,75 @@ URL_CART = "https://store.epicgames.com/en-US/cart"
 URL_CART_SUCCESS = "https://store.epicgames.com/en-US/cart/success"
 URL_ORDER_HISTORY = "https://www.epicgames.com/account/v2/payment/ajaxGetOrderHistory"
 
+# 商品页主 CTA。Epic 约在 2026-10 去掉了 data-testid='purchase-cta-button'，
+# 旧选择器全部落空后，领取流程一直退到"整页文本含 Owned/In Library"的兜底，
+# 而 body 文本里内嵌的 i18n JSON 恒含 "In Library"，于是每个账号都被误判已拥有。
+# 这里保留旧 testid 兼容，并按主按钮的精确文本定位（不含 DLC 的 "Add to Cart"）。
+# 2026-11 实测结构：<button class="... _sidebarBuyButton_96vuv_33"><span>Get</span></button>。
+# 文本在内层 span，button:text-is() 匹配不到，必须用 :has(span:text-is())。
+def _is_checkout_frame_url(url: str | None) -> bool:
+    """识别结账 iframe。2026-11 起 Epic 免费结账改为
+    store.epicgames.com/checkout?purchaseToken=...#/free-checkout，按钮为 "Add to library"；
+    旧版地址含 /purchase。两者都要认，否则点了 Get 后会一直等不到结账界面。"""
+    lowered = (url or "").lower()
+    if "hcaptcha.com" in lowered:
+        return False
+    return "/purchase" in lowered or "purchasetoken=" in lowered or "/checkout?" in lowered
+
+
+SWITCH_ACCOUNT_CARD = "[id^='account-'][data-account-id]"
+
+
+def _masked_email(email: str | None) -> str:
+    """Epic 账号确认页的掩码格式：首字符 + *** + 末字符 + @完整域名。"""
+    local, _, domain = (email or "").strip().lower().partition("@")
+    if not local or not domain:
+        return ""
+    return f"{local[0]}***{local[-1]}@{domain}"
+
+
+def _switch_account_card_matches(card_text: str | None, email: str | None) -> bool | None:
+    """True/False 表示卡片掩码与本账号是否一致；卡片上读不到掩码时返回 None。"""
+    found = re.search(r"\S\*{2,}\S*@[\w.-]+", card_text or "")
+    expected = _masked_email(email)
+    if not found or not expected:
+        return None
+    return found.group(0).lower() == expected
+
+
+def _is_store_challenge_frame_url(url: str | None) -> bool:
+    lowered = (url or "").lower()
+    return "hcaptcha.com" in lowered and "frame=challenge" in lowered and "host=store.epicgames.com" in lowered
+
+
+def _checkout_timeout_shape(page_url: str | None, frame_urls: list[str]) -> str:
+    """结账等待超时时的页面形态，用于日志统计与确定性失败签名。"""
+    url = (page_url or "").lower()
+    if "/id/login/switch-account" in url:
+        return "switch_account"
+    if "/id/login" in url or "/id/" in url.split("?")[0]:
+        return "id_login"
+    if any(_is_store_challenge_frame_url(u) for u in frame_urls):
+        return "store_hcaptcha"
+    if "store.epicgames.com" in url:
+        return "store_other"
+    return "other"
+
+
+class AccountConfirmationRequired(RuntimeError):
+    """点 Get 后被带到 www 的 Confirm Your Account 页，确认后需回到商品页重新点击。"""
+
+
+# 供 document.querySelector 使用的纯 CSS 版本（不含 Playwright 扩展语法）。
+PRODUCT_CTA_CSS = "button[data-testid='purchase-cta-button'], button[class*='sidebarBuyButton']"
+_CTA_TEXTS = ("Get", "In Library", "Owned", "Purchase", "Buy Now", "Pre-Purchase", "Unavailable", "Coming Soon")
+PRODUCT_CTA_SELECTOR = (
+    "button[data-testid='purchase-cta-button'], "
+    "button[class*='sidebarBuyButton'], "
+    + ", ".join(f"button:has(span:text-is('{text}'))" for text in _CTA_TEXTS)
+    + " >> visible=true"
+)
+
 
 URL_PROMOTIONS = "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions"
 URL_PRODUCT_PAGE = "https://store.epicgames.com/en-US/p/"
@@ -189,6 +258,43 @@ async def _await_with_cleanup(awaitable: Any, timeout: float):
         raise
 
 
+async def _wait_for_cloudflare_challenge_clear(page: Page, timeout_s: float = 35.0) -> bool:
+    """等待 Cloudflare "Just a moment" 托管挑战自行放行。
+
+    机场出口的 ASN 信誉参差不齐，第一次访问 store.epicgames.com 时可能先返回
+    403 挑战页。真实浏览器会在几秒到几十秒内完成 JS 校验并跳到目标页；
+    以前这里直接按 domcontentloaded 往下走，会把仍在挑战页的页面误判成
+    cookie 失效或页面结构异常。只在标题/挑战元素命中时等待，普通页面零开销。
+    """
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    await asyncio.sleep(0.5)
+    while True:
+        try:
+            title = (await page.title()) or ""
+        except Exception:
+            title = ""
+        challenge_tokens = (
+            "Just a moment",
+            "One more step",
+            "Un instant",
+            "Cierpliwości",
+            "Un momento",
+            "Vérifiez",
+        )
+        challenge = any(token in title for token in challenge_tokens)
+        if not challenge:
+            with suppress(Exception):
+                challenge = await page.locator(
+                    "[data-t='challengeTitle'], .cf-challenge, "
+                    "input[name='cf-turnstile-response']"
+                ).first.is_visible(timeout=200)
+        if not challenge:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(1.0)
+
+
 async def _goto_or_raise(
     page: Page,
     url: str,
@@ -197,7 +303,7 @@ async def _goto_or_raise(
     timeout: int = 30000,
 ):
     try:
-        return await page.goto(url, wait_until=wait_until, timeout=timeout)
+        response = await page.goto(url, wait_until=wait_until, timeout=timeout)
     except TimeoutError as err:
         # 只保留 host，避免把可能带有会话参数的完整 URL 写入日志。
         host = re.split(r"/", url.removeprefix("https://").removeprefix("http://"), 1)[0]
@@ -205,6 +311,13 @@ async def _goto_or_raise(
         raise PageNavigationTimeout(
             f"Page.goto: Timeout {timeout}ms exceeded host={host}"
         ) from err
+    if response is not None and response.status in (403, 503):
+        wait_s = float(os.getenv("CLOUDFLARE_WAIT_SECONDS", "35"))
+        if not await _wait_for_cloudflare_challenge_clear(page, wait_s):
+            logger.warning(
+                f"Cloudflare challenge did not clear within {wait_s:.0f}s status={response.status}"
+            )
+    return response
 
 
 def _promotion_count(data: dict) -> int:
@@ -293,6 +406,60 @@ def _is_driver_disconnect_error(err: Exception | str) -> bool:
     )
 
 
+def _is_cloudflare_block(status: int, headers: dict) -> bool:
+    content_type = (headers.get("content-type") or "").lower()
+    return status == 403 and (
+        (headers.get("cf-mitigated") or "").lower() == "challenge" or "text/html" in content_type
+    )
+
+
+class SimpleResponse:
+    def __init__(self, status: int, headers: dict, url: str, body: bytes):
+        self.status = status
+        self.headers = headers
+        self.url = url
+        self._body = body
+
+    async def json(self) -> Any:
+        return json.loads(self._body.decode("utf-8"))
+
+
+async def _fetch_order_history_via_tab(page: Page) -> Any:
+    """用真实浏览器标签页导航取订单历史。
+
+    context.request 走 Node HTTP 客户端，TLS 指纹不同于浏览器，
+    2026-10 起被 Cloudflare 以 403 + cf-mitigated: challenge 全量拦截，
+    订单历史因此永远不可用、归属判定只能退化到页面启发式。
+    浏览器导航带着 cf_clearance 与真实指纹，可以正常拿到 JSON。
+    """
+    tab = await page.context.new_page()
+    try:
+        # 接口已迁到 accounts.epicgames.com（www 上同路径会 302 过去）；
+        # goto 返回的是跟随跳转后的最终响应。未登录时最终落到登录页 HTML，
+        # 由调用方按 unexpected_content_type 归为 invalid。
+        response = await tab.goto(URL_ORDER_HISTORY, wait_until="domcontentloaded", timeout=30000)
+        if response is not None and _is_cloudflare_block(response.status, response.headers):
+            # 浏览器会自动完成挑战并重新请求，等那次真正的响应。
+            response = await tab.wait_for_event(
+                "response",
+                predicate=lambda r: "/account/v2/payment/ajaxGetOrderHistory" in r.url
+                and not (300 <= r.status < 400)
+                and (r.headers.get("cf-mitigated") or "").lower() != "challenge",
+                timeout=20000,
+            )
+        if response is None:
+            raise OrderHistoryUnavailable("transient no_response", status="transient")
+        status = response.status
+        headers = response.headers
+        body = b""
+        if status < 300:
+            body = await response.body()
+        return SimpleResponse(status=status, headers=headers, url=response.url, body=body)
+    finally:
+        with suppress(Exception):
+            await tab.close()
+
+
 async def _fetch_order_items(page: Page) -> List[OrderItem]:
     """Read order history with the browser cookie jar without leaving checkout."""
     response = await page.context.request.get(
@@ -300,9 +467,19 @@ async def _fetch_order_items(page: Page) -> List[OrderItem]:
         headers={"Accept": "application/json"},
         timeout=15000,
     )
+    if _is_cloudflare_block(response.status, response.headers):
+        logger.info("order_history_cloudflare_challenge fallback=browser_tab")
+        try:
+            response = await _fetch_order_history_via_tab(page)
+        except Exception as exc:
+            raise OrderHistoryUnavailable(
+                f"transient browser_tab_failed type={type(exc).__name__}", status="transient"
+            ) from exc
     status = response.status
     content_type = response.headers.get("content-type", "").lower()
     final_url = response.url
+    if 300 <= status < 400:
+        raise OrderHistoryUnavailable(f"redirected status={status}", status="invalid")
     if status in {401, 403}:
         raise OrderHistoryUnavailable(
             f"order_history_forbidden status={status}", status="forbidden"
@@ -541,6 +718,36 @@ class EpicAgent:
             promotions = selected
         self._promotions = promotions
 
+    async def _wait_store_login_state(self, polls: int = 4, interval_ms: int = 3000) -> str | None:
+        """isloggedin 为 false 时再给商店 SSO 一段时间，中途刷新一次页面。"""
+        status: str | None = "false"
+        for attempt in range(polls):
+            if attempt == polls // 2:
+                # 新建 profile 只在 www.epicgames.com 登录过，商店侧会话不会自己
+                # 建立；单纯刷新商店页无效（线上 m187/yiwa 两轮复现）。走带
+                # redirectUrl 的登录入口，Epic 会在 www 已登录时直接跳回商店完成 SSO。
+                logger.warning("商店仍显示未登录，经登录入口跳转商店以完成 SSO")
+                with suppress(Exception):
+                    await _goto_or_raise(self.page, URL_LOGIN, timeout=30000)
+                with suppress(Exception):
+                    await self.page.wait_for_url("**store.epicgames.com/**", timeout=20000)
+                if "/id/login/switch-account" in (self.page.url or ""):
+                    with suppress(Exception):
+                        await EpicGames._confirm_switch_account(self.page)
+                if "store.epicgames.com" not in (self.page.url or ""):
+                    logger.warning(f"SSO 跳转未回到商店，当前页面: {(self.page.url or '')[:120]}")
+                    with suppress(Exception):
+                        await _goto_or_raise(self.page, URL_CLAIM, timeout=30000)
+            await self.page.wait_for_timeout(interval_ms)
+            with suppress(Exception):
+                status = await self.page.locator("//egs-navigation").get_attribute(
+                    "isloggedin", timeout=5000
+                )
+            if status != "false":
+                logger.info(f"商店登录状态已同步: isloggedin={status} (第 {attempt + 1} 次检查)")
+                return status
+        return status
+
     async def _should_ignore_task(self) -> tuple[bool, GameCollectResult]:
         """
         检查是否应该忽略任务
@@ -555,6 +762,9 @@ class EpicAgent:
         """
         self._ctx_cookies_is_available = False
         await _goto_or_raise(self.page, URL_CLAIM, timeout=30000)
+        if await EpicGames._is_cloudflare_challenge(self.page):
+            logger.warning("⚠️ 领取页仍被 Cloudflare 挑战拦截，切换出口重试")
+            raise CloudflareBlockedException("Store front blocked by Cloudflare challenge")
 
         # ============================================================
         # 🔥 关键修复：等待页面稳定，防止 JS 重定向导致检测遗漏
@@ -603,6 +813,12 @@ class EpicAgent:
                 "authorized cookie session"
             )
             status = None
+
+        if status == "false":
+            # 登录发生在 www.epicgames.com，商店还要做一次跨域 SSO 交换；
+            # 页面刚加载时 isloggedin 可能短暂为 false。线上曾出现刚在
+            # /account/personal 验证成功、几秒后就被判 cookie_invalid 的情况。
+            status = await self._wait_store_login_state()
 
         if status == "false":
             logger.error("❌ Cookie 无效，账号未登录")
@@ -745,7 +961,7 @@ class EpicGames:
             ]
             purchase_frames = [
                 fr for fr in page.frames
-                if fr != page.main_frame and fr not in pci_frames and "/purchase" in (fr.url or "").lower()
+                if fr != page.main_frame and fr not in pci_frames and _is_checkout_frame_url(fr.url)
             ]
             c_list.extend((f"pci_frame[{i}] {fr.url[:120]}", fr) for i, fr in enumerate(pci_frames))
             c_list.extend((f"purchase_frame[{i}] {fr.url[:120]}", fr) for i, fr in enumerate(purchase_frames))
@@ -869,7 +1085,7 @@ class EpicGames:
     async def _current_product_is_owned(page: Page) -> bool:
         """Check only the product CTA; page-wide text contains unrelated owned labels."""
         try:
-            button = page.locator("button[data-testid='purchase-cta-button']").first
+            button = page.locator(PRODUCT_CTA_SELECTOR).first
             if not await button.is_visible(timeout=1000):
                 return False
             text = " ".join((await button.text_content(timeout=1000) or "").upper().split())
@@ -938,15 +1154,47 @@ class EpicGames:
                     logger.info(f"    {k}" + (f" (×{n})" if n > 1 else ""))
 
     @staticmethod
-    async def _wait_for_checkout_surface(page: Page, timeout_ms: int = 45000) -> str:
-        """Wait until Epic exposes a checkout surface or a terminal page state."""
+    async def _wait_for_checkout_surface(
+        page: Page, timeout_ms: int = 45000, agent: Any = None
+    ) -> str:
+        """Wait until Epic exposes a checkout surface or a terminal page state.
+
+        额外处理两种 2026-11 起高频出现、此前只能干等超时的中间态：
+        - www 的 /id/login/switch-account 账号确认页：确认后返回 "account_confirmed"，
+          由调用方回到商品页重新点击；
+        - 商品页（store 域）上直接弹出的 hCaptcha：有 agent 时就地解题，最多 2 次。
+        """
         deadline = time.monotonic() + timeout_ms / 1000
+        solves = 0
         while time.monotonic() < deadline:
             if page.url.startswith(URL_CART_SUCCESS):
                 return "success_url"
 
-            if any("/purchase" in frame.url.lower() for frame in page.frames):
+            if any(_is_checkout_frame_url(frame.url) for frame in page.frames):
                 return "purchase_frame"
+
+            if "/id/login/switch-account" in (page.url or ""):
+                if await EpicGames._confirm_switch_account(page):
+                    return "account_confirmed"
+                logger.error("FAILURE_SIGNATURE:checkout:switch_account_unconfirmed")
+                raise RuntimeError("account confirmation page could not be confirmed")
+
+            if (
+                agent is not None
+                and solves < 2
+                and any(_is_store_challenge_frame_url(frame.url) for frame in page.frames)
+                and await EpicGames._has_visible_hcaptcha_challenge(page, timeout_ms=500)
+            ):
+                solves += 1
+                logger.info(f"🧩 商品页出现 hCaptcha 挑战（第 {solves} 次），启动验证码识别")
+                try:
+                    signal = await agent.wait_for_challenge()
+                    logger.info(f"商品页 hCaptcha 结果: {signal}")
+                except Exception as err:
+                    logger.warning(f"⚠️ 商品页 hCaptcha 识别异常: {err}")
+                # 解题耗时不计入等待结账的时限
+                deadline = max(deadline, time.monotonic() + 20)
+                continue
 
             if await EpicGames._handle_device_not_supported_modal(page):
                 logger.info("✅ 已自动跳过设备不支持弹窗，继续等待结账页面")
@@ -960,9 +1208,49 @@ class EpicGames:
             # frame; Camoufox can leave those protocol calls pending forever.
             await asyncio.sleep(0.5)
 
-        logger.warning("⚠️ 等待结账界面超时，开始保存结账调试现场")
+        shape = _checkout_timeout_shape(page.url, [f.url for f in page.frames])
+        logger.warning(f"⚠️ 等待结账界面超时，开始保存结账调试现场 shape={shape}")
+        if shape == "id_login":
+            # 被带到登录页属于确定性失败（会话或流程问题），重试通常不会好转，
+            # 交给 worker 按签名短路，避免把整个周期的尝试次数耗光。
+            logger.error("FAILURE_SIGNATURE:checkout:id_login")
         await EpicGames._save_checkout_debug(page, "checkout_surface_timeout")
         raise TimeoutError("Timed out waiting for checkout iframe or terminal checkout state")
+
+    @staticmethod
+    async def _confirm_switch_account(page: Page, timeout_ms: int = 20000) -> bool:
+        """在 www 的 Confirm Your Account 页点击本账号卡片。
+
+        只在卡片与本账号一致时点击：读得到掩码邮箱就必须匹配；读不到时只接受
+        唯一一张卡片。点完等待跳回 store。
+        """
+        cards = page.locator(SWITCH_ACCOUNT_CARD)
+        target = None
+        with suppress(Exception):
+            await cards.first.wait_for(state="visible", timeout=8000)
+        count = 0
+        with suppress(Exception):
+            count = await cards.count()
+        for idx in range(count):
+            card = cards.nth(idx)
+            text = ""
+            with suppress(Exception):
+                text = await card.inner_text(timeout=2000)
+            match = _switch_account_card_matches(text, settings.EPIC_EMAIL)
+            if match is True or (match is None and count == 1):
+                target = card
+                break
+        if target is None:
+            logger.error(f"account_confirm_mismatch cards={count}")
+            return False
+        logger.info("检测到 Epic 账号确认页，确认当前账号后返回商店")
+        try:
+            await target.click(timeout=10000)
+            await page.wait_for_url("**store.epicgames.com/**", timeout=timeout_ms)
+        except Exception as err:
+            logger.warning(f"⚠️ 账号确认后未返回商店: {err}")
+            return False
+        return True
 
     @staticmethod
     async def _save_checkout_debug(page: Page, reason: str) -> None:
@@ -1081,49 +1369,40 @@ class EpicGames:
 
     @staticmethod
     async def _handle_eula_modal(page: Any) -> bool:
-        """Accept Epic's End User License Agreement (EULA) modal if present."""
+        """Accept Epic's End User License Agreement (EULA) modal if present.
+
+        只认可见的 [role='dialog'] 且文字含许可协议。曾用 body.text_content() 兜底，
+        但商店页内嵌的 i18n JSON 恒含 "license agreement"，导致每次都误判有弹窗
+        （11-19~23 共 753 次），还会去点整页任意未勾选的 checkbox/label。
+        勾选与点击都限定在 dialog 内部。
+        """
         if not hasattr(page, "locator"):
             return False
 
         try:
             dialog = None
-            try:
+            with suppress(Exception):
                 candidate = page.locator("[role='dialog']").filter(
                     has_text=re.compile(r"(license agreement|eula|许可协议)", re.I)
                 ).first
                 if await candidate.is_visible(timeout=300):
                     dialog = candidate
-            except Exception:
-                dialog = None
-
             if dialog is None:
-                body_text = ""
-                with suppress(Exception):
-                    body_text = (await page.locator("body").text_content(timeout=500) or "").lower()
-                if "end user license agreement" not in body_text and "license agreement" not in body_text:
-                    return False
+                return False
 
             logger.info("ℹ️ 检测到 Epic EULA 许可协议弹窗，准备自动勾选并接受")
 
             clicked_cb = await _await_with_cleanup(
-                page.evaluate(
-                    """() => {
-                        const checkboxes = Array.from(document.querySelectorAll('[role="checkbox"], input[type="checkbox"]'));
+                dialog.evaluate(
+                    """(root) => {
+                        const checkboxes = Array.from(root.querySelectorAll('[role="checkbox"], input[type="checkbox"]'));
                         for (const cb of checkboxes) {
-                            const isChecked = cb.getAttribute('aria-checked') === 'true' || 
-                                              cb.getAttribute('data-state') === 'checked' || 
+                            const isChecked = cb.getAttribute('aria-checked') === 'true' ||
+                                              cb.getAttribute('data-state') === 'checked' ||
                                               cb.checked;
                             if (!isChecked) {
                                 cb.scrollIntoView({block: 'center', inline: 'center'});
                                 cb.click();
-                                return true;
-                            }
-                        }
-                        const labels = Array.from(document.querySelectorAll('label, #agree'));
-                        for (const lb of labels) {
-                            const text = (lb.textContent || '').toLowerCase();
-                            if (text.includes('agree') || text.includes('license')) {
-                                lb.click();
                                 return true;
                             }
                         }
@@ -1139,9 +1418,9 @@ class EpicGames:
             accepted = False
             for _ in range(3):
                 accepted = await _await_with_cleanup(
-                    page.evaluate(
-                        """() => {
-                            const buttons = Array.from(document.querySelectorAll('button'));
+                    dialog.evaluate(
+                        """(root) => {
+                            const buttons = Array.from(root.querySelectorAll('button'));
                             for (const btn of buttons) {
                                 const text = (btn.textContent || '').trim().toLowerCase();
                                 if ((text === 'accept' || text === '接受' || text === 'agree') && !btn.disabled) {
@@ -1163,9 +1442,8 @@ class EpicGames:
                 logger.info("✅ 已点击 Accept 接受 EULA 协议")
                 await page.wait_for_timeout(2000)
                 return True
-            else:
-                logger.warning("⚠️ 发现 EULA 弹窗但未能在时限内点击 Accept 按钮")
-                return False
+            logger.warning("⚠️ 发现 EULA 弹窗但未能在时限内点击 Accept 按钮")
+            return False
 
         except Exception as err:
             logger.warning(f"⚠️ 处理 Epic EULA 弹窗异常: {err}")
@@ -1201,7 +1479,7 @@ class EpicGames:
         """Verify ownership on the product page after checkout closes."""
         try:
             await _goto_or_raise(page, product_url, timeout=30000)
-            purchase_btn = page.locator("//button[@data-testid='purchase-cta-button']").first
+            purchase_btn = page.locator(PRODUCT_CTA_SELECTOR).first
             deadline = time.monotonic() + timeout_seconds
             last_text = ""
             last_disabled = False
@@ -1250,18 +1528,25 @@ class EpicGames:
             raise RuntimeError(f"checkout cta click failed: {force_error}") from force_error
 
     @staticmethod
-    async def _click_product_page_cta(page: Page, expect_checkout: bool = True) -> None:
+    async def _click_product_page_cta(
+        page: Page, expect_checkout: bool = True, agent: Any = None
+    ) -> None:
         """Click the product page CTA and verify the next checkout surface appears."""
-        selector = "button[data-testid='purchase-cta-button']"
-        button = page.locator(selector).first
+        button = page.locator(PRODUCT_CTA_SELECTOR).first
 
         async def _confirm_surface(label: str, timeout_ms: int = 30000) -> bool:
             if not expect_checkout:
                 return True
             try:
-                surface = await EpicGames._wait_for_checkout_surface(page, timeout_ms=timeout_ms)
+                surface = await EpicGames._wait_for_checkout_surface(
+                    page, timeout_ms=timeout_ms, agent=agent
+                )
+                if surface == "account_confirmed":
+                    raise AccountConfirmationRequired("account confirmed; re-open product page")
                 logger.info(f"✅ 商品页 CTA {label} 后进入结账状态: {surface}")
                 return True
+            except AccountConfirmationRequired:
+                raise
             except Exception as err:
                 logger.warning(f"⚠️ 商品页 CTA {label} 后未出现结账界面: {err}")
                 return False
@@ -1295,7 +1580,7 @@ class EpicGames:
                 _metric_inc("checkout_surface_pending_total")
                 logger.warning("⚠️ 商品页 CTA 已进入 pending 状态，跳过重复 fallback")
                 raise CheckoutInitializationPending("Epic checkout initialization remained pending")
-        except CheckoutInitializationPending:
+        except (CheckoutInitializationPending, AccountConfirmationRequired):
             raise
         except Exception as click_error:
             logger.warning(f"⚠️ 商品页 CTA 常规点击失败: {click_error}")
@@ -1325,7 +1610,7 @@ class EpicGames:
                         button.click();
                         return {clicked: true};
                     }""",
-                    selector,
+                    PRODUCT_CTA_CSS,
                 ),
                 timeout=6,
             )
@@ -1336,6 +1621,8 @@ class EpicGames:
             await page.wait_for_timeout(2000)
             if await _confirm_surface("fallback click", timeout_ms=30000):
                 return
+        except AccountConfirmationRequired:
+            raise
         except Exception as fallback_error:
             logger.warning(f"⚠️ 商品页 CTA fallback click 失败: {fallback_error}")
 
@@ -1590,8 +1877,8 @@ class EpicGames:
             load_tag = " [⏳ 处理中 Spinner 激活]" if is_loading else ""
             logger.info(f"🔁 等待入库确认: 第 {attempt} 次复核，剩余约 {remaining}s{load_tag}")
 
-            # 如果连续 3 次（约 9s）未确认成功，且当前无可见验证码遮挡，结账按钮依然可见且未禁用，执行一次补点提交
-            if container and attempt == 3:
+            # 如果连续 3 次（约 9s）未确认成功，且当前无 Loading Spinner 且无可见验证码遮挡，结账按钮依然可见且未禁用，执行一次补点提交
+            if container and attempt == 3 and not is_loading:
                 if not await self._has_visible_hcaptcha_challenge(page, timeout_ms=200):
                     with suppress(Exception):
                         retry_btn = container.locator("button:has-text('Add to library'), button:has-text('Place Order')").first
@@ -1739,6 +2026,7 @@ class EpicGames:
                 elif await self._has_visible_hcaptcha_challenge(page, timeout_ms=1500):
                     has_captcha = True
 
+                captcha_solved_this_round = False
                 if has_captcha:
                     try:
                         logger.info(f"🧩 检测到可见 hCaptcha 挑战 (第 {round_idx} 轮)，启动验证码识别")
@@ -1746,6 +2034,7 @@ class EpicGames:
                         if signal != ChallengeSignal.SUCCESS:
                             raise RuntimeError(f"hcaptcha challenge returned {signal}")
                         challenge_error = None
+                        captcha_solved_this_round = True
                         logger.info("✅ 验证码挑战成功通过，等待弹窗淡出闭合...")
                         fade_deadline = time.monotonic() + 8.0
                         while time.monotonic() < fade_deadline:
@@ -1761,6 +2050,36 @@ class EpicGames:
                         page, product_url, namespace, allow_page_reload=False
                     ):
                         return True
+
+                    if captcha_solved_this_round:
+                        logger.info("⏳ 验证码已通过，等待 Epic 自动提交订单（禁止二次点击 CTA）...")
+                        post_captcha_deadline = time.monotonic() + 15.0
+                        poll_idx = 0
+                        new_captcha_detected = False
+                        while time.monotonic() < post_captcha_deadline:
+                            poll_idx += 1
+                            if await self._confirm_checkout_success(
+                                page,
+                                product_url,
+                                namespace,
+                                check_order_history=(poll_idx % 2 == 0),
+                                allow_page_reload=False,
+                            ):
+                                logger.success("🎉 验证码通过后 Epic 自动提交订单确认入库成功！")
+                                return True
+                            if (
+                                (hasattr(agent, "_captcha_payload_queue") and not agent._captcha_payload_queue.empty())
+                                or await self._has_visible_hcaptcha_challenge(page, timeout_ms=300)
+                            ):
+                                logger.info("🔍 验证码通过后再次出现可见 hCaptcha 挑战，进入下一轮识别...")
+                                new_captcha_detected = True
+                                break
+                            await asyncio.sleep(1.5)
+                        if new_captcha_detected:
+                            continue
+                        # 未出现新验证码也未入库：退出 3 轮抢跑循环，直接交由下方 35s
+                        # _wait_for_checkout_confirmation（含 Spinner 观测、单次补点与 reload 核验）收尾。
+                        break
 
                 # 3. 重新探测最新结账容器与按钮
                 with suppress(Exception):
@@ -1893,13 +2212,10 @@ class EpicGames:
             # ------------------------------------------------------------
 
             # 1. 尝试找到主按钮
-            purchase_btn = page.locator("//button[@data-testid='purchase-cta-button']").first
-            cta_candidate_selectors = [
-                "//button[@data-testid='purchase-cta-button']",
-                "button[data-testid='purchase-cta-button']",
-                "//aside//button[not(@disabled)]",
-                "//button[contains(@class, 'purchase') and not(@disabled)]",
-            ]
+            purchase_btn = page.locator(PRODUCT_CTA_SELECTOR).first
+            # 不再使用 //aside//button 之类的通用回退：它可能命中 Wishlist/Share，
+            # 随后按按钮文本做出错误判断。找不到主 CTA 就如实记为 failed。
+            cta_candidate_selectors = [PRODUCT_CTA_SELECTOR]
 
             # 2. 检查按钮可见性与状态（渐进式轮询最多 30 秒，含 Cloudflare 盾检测）
             active_btn = None
@@ -1932,16 +2248,10 @@ class EpicGames:
                     if active_btn is not None:
                         break
 
-                    try:
-                        all_text = await _await_with_cleanup(
-                            page.locator("body").text_content(timeout=1000),
-                            timeout=2,
-                        )
-                        if any(w in (all_text or "") for w in ["In Library", "Owned"]):
-                            is_owned = True
-                            break
-                    except Exception:
-                        pass
+                    # 已移除"整页文本含 In Library/Owned 即判已拥有"的兜底：
+                    # text_content 会读到 <script> 内的 i18n JSON（恒含 "In Library"），
+                    # 匿名访客也会命中，导致 2026-10 起所有领取都被误判为已拥有。
+                    # 已拥有只认主 CTA 的文本（见下方按钮状态判断）。
 
                     try:
                         continue_btn = page.locator("//button//span[text()='Continue' or text()='View Product']").first
@@ -1971,6 +2281,13 @@ class EpicGames:
                         dump_html = await page.content()
                         Path("/app/app/volumes/runtime/not_found_btn.html").write_text(dump_html, encoding="utf-8")
                     logger.warning(f"⚠️ 找不到购买按钮 (已等待 {int(time.time() - start_wait)}s)")
+                    page_text = ""
+                    with suppress(Exception):
+                        page_text = (await page.locator("main, body").first.inner_text(timeout=3000) or "").lower()
+                    if "unavailable in your platform or region" in page_text:
+                        # 账号所属地区不提供该游戏，换出口重试无效（11-20~24 两个账号换遍出口仍如此）。
+                        logger.error("FAILURE_SIGNATURE:product:region_unavailable")
+                        logger.warning(f"⚠️ 该游戏在此账号地区不可领取: {promotion.title}")
                     outcomes[promotion.title] = "failed"
                     self._emit_game_result(promotion.title, "failed")
                     continue
@@ -2023,8 +2340,26 @@ class EpicGames:
             # 6. 尝试领取
             # 单个游戏的结账/验证码失败不应中断整轮任务；记录失败后继续处理后续游戏。
             try:
-                await self._click_product_page_cta(page, expect_checkout=True)
-                surface = await self._wait_for_checkout_surface(page, timeout_ms=60000)
+                # AgentV 必须在点击前创建：它在构造时注册 getcaptcha 响应监听，
+                # 商品页 hCaptcha 的 payload 若早于监听器到达就再也拿不到。
+                cta_agent = AgentV(page=page, agent_config=settings)
+                for cta_attempt in range(2):
+                    try:
+                        await self._click_product_page_cta(
+                            page, expect_checkout=True, agent=cta_agent
+                        )
+                        surface = await self._wait_for_checkout_surface(
+                            page, timeout_ms=60000, agent=cta_agent
+                        )
+                        if surface == "account_confirmed":
+                            raise AccountConfirmationRequired("account confirmed after cta")
+                        break
+                    except AccountConfirmationRequired:
+                        if cta_attempt:
+                            raise RuntimeError("account confirmation repeated after re-click")
+                        logger.info("账号已确认，回到商品页重新点击")
+                        await _goto_or_raise(page, url, timeout=30000)
+                        await page.wait_for_timeout(3000)
                 logger.info(f"✅ 商品页进入结账状态: {surface}")
 
                 # 点击后，转入即时结账流程

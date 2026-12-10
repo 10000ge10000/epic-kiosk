@@ -17,6 +17,7 @@ import hashlib
 from contextlib import suppress
 from pathlib import Path
 
+from app.alerts import send_alert
 from app.secure_store import (
     CredentialCipher,
     account_ref,
@@ -28,6 +29,7 @@ from app.secure_store import (
     record_game_result,
     safe_profile_path,
     task_cycle_is_active,
+    task_run_is_terminal,
     update_task,
 )
 
@@ -94,6 +96,46 @@ WARP_FALLBACK_HOST = os.getenv("WARP_FALLBACK_HOST", "zen-airport-proxy")
 WARP_FALLBACK_START_PORT = int(os.getenv("WARP_FALLBACK_START_PORT", "19025"))
 WARP_FALLBACK_COUNT = max(1, int(os.getenv("WARP_FALLBACK_COUNT", "27")))
 ENABLE_PROXY_FALLBACK_POOL = os.getenv("ENABLE_PROXY_FALLBACK_POOL", "true").lower() in ("true", "1", "yes", "on")
+
+
+def _load_proxy_slots() -> list[dict]:
+    """按 PROXY_POOLS_JSON 生成扁平槽位池。
+
+    配置示例（按优先级排列）：
+        [{"name":"warp","host":"zen-warp-1","start_port":19000,"count":16},
+         {"name":"airport","host":"epic-airport-proxy","start_port":19200,"count":61}]
+    未配置时返回空列表，保持旧版 primary/fallback 两段式逻辑。
+    """
+    raw = os.getenv("PROXY_POOLS_JSON", "").strip()
+    if not raw:
+        return []
+    try:
+        pools = json.loads(raw)
+    except (TypeError, ValueError):
+        print("PROXY_POOLS_JSON 解析失败，回退旧版双池配置")
+        return []
+    slots: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for pool in pools if isinstance(pools, list) else []:
+        if not isinstance(pool, dict) or not bool(pool.get("enabled", True)):
+            continue
+        name = str(pool.get("name") or "proxy")
+        host = str(pool.get("host") or "").strip()
+        start = int(pool.get("start_port", 0))
+        count = max(0, int(pool.get("count", 0)))
+        if not host or count <= 0:
+            continue
+        for offset in range(count):
+            key = (host, start + offset)
+            if key in seen:
+                continue
+            seen.add(key)
+            slots.append({"pool": name, "host": host, "port": start + offset})
+    return slots
+
+
+PROXY_SLOTS = _load_proxy_slots()
+PROXY_SLOT_COUNT = len(PROXY_SLOTS)
 
 # 保持原有单一变量兼容引用
 WARP_PROXY_HOST = WARP_PRIMARY_HOST
@@ -312,11 +354,12 @@ def worker_heartbeat_loop() -> None:
 
 
 def get_warp_index_for_email(email: str | None) -> int:
-    if WARP_PROXY_COUNT <= 1:
+    total = PROXY_SLOT_COUNT or WARP_PROXY_COUNT
+    if total <= 1:
         return 0
     seed = (email or "").strip().lower().encode("utf-8")
     digest = hashlib.sha256(seed).digest()
-    return int.from_bytes(digest[:4], "big") % WARP_PROXY_COUNT
+    return int.from_bytes(digest[:4], "big") % total
 
 
 def get_task_warp_index(task_data: dict) -> int:
@@ -325,9 +368,10 @@ def get_task_warp_index(task_data: dict) -> int:
         override = int(task_data.get("retry_data", {}).get("warp_index"))
     except (TypeError, ValueError):
         return default_index
-    if WARP_PROXY_COUNT <= 0:
+    total = PROXY_SLOT_COUNT or WARP_PROXY_COUNT
+    if total <= 0:
         return 0
-    return override % WARP_PROXY_COUNT
+    return override % total
 
 
 def next_retry_warp_index(error_type: str, current_index: int) -> int:
@@ -339,23 +383,35 @@ def next_retry_warp_index(error_type: str, current_index: int) -> int:
         "checkout_failed",
         "cloudflare_blocked",
     }
-    if error_type not in rotatable_errors or WARP_PROXY_COUNT <= 1:
+    total = PROXY_SLOT_COUNT or WARP_PROXY_COUNT
+    if error_type not in rotatable_errors or total <= 1:
         return current_index
-    return (current_index + 1) % WARP_PROXY_COUNT
+    return (current_index + 1) % total
 
 
 _CURRENT_TASK_PROXY_URL: str = ""
 
 
+def get_proxy_slot(idx: int) -> dict:
+    if PROXY_SLOTS:
+        return PROXY_SLOTS[int(idx) % len(PROXY_SLOTS)]
+    return {
+        "pool": "primary",
+        "host": WARP_PRIMARY_HOST,
+        "port": WARP_PRIMARY_START_PORT + int(idx),
+    }
+
+
 def get_warp_proxy_port(idx: int) -> int:
-    return WARP_PRIMARY_START_PORT + idx
+    return int(get_proxy_slot(idx)["port"])
 
 
 def get_warp_proxy_url(idx: int) -> str:
     global _CURRENT_TASK_PROXY_URL
     if _CURRENT_TASK_PROXY_URL:
         return _CURRENT_TASK_PROXY_URL
-    return f"http://{WARP_PRIMARY_HOST}:{get_warp_proxy_port(idx)}"
+    slot = get_proxy_slot(idx)
+    return f"http://{slot['host']}:{slot['port']}"
 
 
 def check_proxy_endpoint(host: str, port: int, timeout: int = 5) -> tuple[bool, str]:
@@ -392,9 +448,9 @@ def check_proxy_endpoint(host: str, port: int, timeout: int = 5) -> tuple[bool, 
 
 
 def check_warp_proxy(idx: int = 0) -> tuple[bool, str]:
-    """检测指定 WARP 主池出口是否可用（保留向后兼容接口）。"""
-    port = get_warp_proxy_port(idx)
-    return check_proxy_endpoint(WARP_PRIMARY_HOST, port)
+    """检测指定槽位出口是否可用（保留向后兼容接口）。"""
+    slot = get_proxy_slot(idx)
+    return check_proxy_endpoint(slot["host"], int(slot["port"]))
 
 
 def quick_probe_endpoint(host: str, port: int, timeout: float = 0.3) -> bool:
@@ -408,20 +464,21 @@ def quick_probe_endpoint(host: str, port: int, timeout: float = 0.3) -> bool:
 
 
 def quick_probe_proxy(idx: int, timeout: float = 0.5) -> bool:
-    """毫秒级快速探测 WARP 主池代理端口 TCP 连通性。"""
-    port = get_warp_proxy_port(idx)
-    return quick_probe_endpoint(WARP_PRIMARY_HOST, port, timeout)
+    """毫秒级快速探测指定槽位代理端口 TCP 连通性。"""
+    slot = get_proxy_slot(idx)
+    return quick_probe_endpoint(slot["host"], int(slot["port"]), timeout)
 
 
 def get_fast_healthy_proxy_index(preferred_idx: int, max_scan: int = 10) -> int:
-    """从首选端口开始快速探测，若异常则在毫秒级内自动顺延至下一个健康端口。"""
-    if WARP_PRIMARY_COUNT <= 1:
+    """从首选槽位开始快速探测，若异常则在毫秒级内自动顺延至下一个健康端口。"""
+    total = PROXY_SLOT_COUNT or WARP_PRIMARY_COUNT
+    if total <= 1:
         return 0
     if quick_probe_proxy(preferred_idx, timeout=0.5):
         return preferred_idx
 
-    for step in range(1, min(max_scan, WARP_PRIMARY_COUNT)):
-        candidate = (preferred_idx + step) % WARP_PRIMARY_COUNT
+    for step in range(1, min(max_scan, total)):
+        candidate = (preferred_idx + step) % total
         if quick_probe_proxy(candidate, timeout=0.4):
             print(
                 f"⚡ 端口 {get_warp_proxy_port(preferred_idx)} 异常，毫秒级快速顺延至健康出口: "
@@ -565,6 +622,55 @@ def _record_proxy_metric(idx: int, status: str, exit_ip: str, pool_name: str, po
         r.set("metrics:warp:current", payload, ex=300)
 
 
+def _ensure_proxy_slots_ready(preferred_index: int = 0) -> ProxyReadinessResult:
+    """按扁平槽位顺序扫描多代理池，命中第一个未拉黑的可用出口。"""
+    global _CURRENT_TASK_PROXY_URL
+    total = len(PROXY_SLOTS)
+    if total == 0:
+        return ProxyReadinessResult(False, preferred_index, "", "none")
+    scan_limit = min(max(1, int(os.getenv("PROXY_POOL_SCAN_LIMIT", "24"))), total)
+    start = preferred_index % total
+    last_reachable: tuple[int, dict, str] | None = None
+
+    for step in range(scan_limit):
+        idx = (start + step) % total
+        slot = PROXY_SLOTS[idx]
+        host, port = slot["host"], int(slot["port"])
+        if not quick_probe_endpoint(host, port, timeout=0.4):
+            continue
+        success, info = check_proxy_endpoint(host, port, timeout=5)
+        if not success:
+            continue
+        exit_ip = info
+        last_reachable = (idx, slot, exit_ip)
+        if is_exit_ip_blocked(exit_ip):
+            print(
+                f"⚠️ [{slot['pool']}] 出口 IP {exit_ip} 处于 Epic 风控黑名单，"
+                f"顺延探测下一个端口... [{step + 1}/{scan_limit}]"
+            )
+            continue
+        proxy_url = f"http://{host}:{port}"
+        _CURRENT_TASK_PROXY_URL = proxy_url
+        print(f"✅ [{slot['pool']}] 命中纯净出口 - IP: {exit_ip} ({host}:{port})")
+        _record_proxy_metric(idx, "healthy", exit_ip, slot["pool"], port)
+        return ProxyReadinessResult(True, idx, proxy_url, slot["pool"])
+
+    if last_reachable:
+        idx, slot, exit_ip = last_reachable
+        proxy_url = f"http://{slot['host']}:{slot['port']}"
+        _CURRENT_TASK_PROXY_URL = proxy_url
+        print(
+            f"⚠️ [{slot['pool']}] 连续轮换出口均处于风控记录中，"
+            f"降级放行: {exit_ip} ({slot['host']}:{slot['port']})"
+        )
+        _record_proxy_metric(idx, "degraded", exit_ip, slot["pool"], int(slot["port"]))
+        return ProxyReadinessResult(True, idx, proxy_url, f"{slot['pool']}_degraded")
+
+    print("❌ 所有代理池健康探测均失败")
+    _CURRENT_TASK_PROXY_URL = ""
+    return ProxyReadinessResult(False, preferred_index, "", "none")
+
+
 def ensure_warp_ready(preferred_index: int = 0) -> ProxyReadinessResult:
     """
     两级双池代理调度器 (Tiered Dual-Pool Router)：
@@ -583,6 +689,9 @@ def ensure_warp_ready(preferred_index: int = 0) -> ProxyReadinessResult:
                 ex=300,
             )
         return ProxyReadinessResult(True, preferred_index, "", "none")
+
+    if PROXY_SLOTS:
+        return _ensure_proxy_slots_ready(preferred_index)
 
     # ============================================================
     # 阶段 1: 优先扫描 WARP 主池 (Primary Pool: zen-warp-1:19000~19015)
@@ -711,6 +820,41 @@ def reset_profile_for_retry(profile_id: str, ref: str) -> int:
         except Exception as exc:
             print(f"Account {ref}: profile cleanup failed error={type(exc).__name__}")
     return removed
+
+
+DETERMINISTIC_FAILURE_THRESHOLD = int(os.getenv("DETERMINISTIC_FAILURE_THRESHOLD", "2"))
+
+
+def register_failure_signature(task_data: dict, signature: str) -> bool:
+    """同一账号在同一周期内重复出现同一确定性失败签名时停止重试并告警。
+
+    返回 True 表示已终止该任务（调用方应直接返回）。
+    """
+    email = task_data.get("email", "")
+    cycle_id = str(task_data.get("retry_data", {}).get("cycle_id", "") or "none")
+    key = f"failsig:{account_ref(email)}:{cycle_id[:16]}:{signature}"
+    try:
+        count = int(r.incr(key))
+        r.expire(key, 8 * 86400)
+    except Exception as exc:
+        print(f"Failure signature tracking unavailable: type={type(exc).__name__}")
+        return False
+    if count < DETERMINISTIC_FAILURE_THRESHOLD:
+        return False
+    set_task_feedback(
+        task_data,
+        status="❌ 同一流程失败重复出现，已停止自动重试",
+        result="fail",
+        hint=f"失败签名 {signature}，需排查页面流程后手动重排",
+        state="manual_required",
+        error_type="deterministic_failure",
+    )
+    print(f"Account {account_ref(email)}: deterministic failure signature={signature} count={count}")
+    with suppress(Exception):
+        # 同一签名 1 小时内只告警一次；消息不含账号信息。
+        if r.set(f"alert:failsig:{signature}", "1", nx=True, ex=3600):
+            send_alert(f"确定性失败 {signature} 重复出现，相关账号已停止自动重试，请排查")
+    return True
 
 
 def schedule_cookie_invalid_retry(task_data: dict) -> bool:
@@ -1589,6 +1733,7 @@ def run_task(task_data):
     is_already_owned = False
     collection_completed = False
     game_results: dict[str, str] = {}
+    failure_signatures: list[str] = []
     discovered_games: list[str] = []
 
     # 🔥 新增：记录最终的错误类型
@@ -1687,6 +1832,12 @@ def run_task(task_data):
                             is_fatal_failure = True
 
                     continue
+
+            if "FAILURE_SIGNATURE:" in line:
+                match = re.search(r"FAILURE_SIGNATURE:([\w:.-]+)", line)
+                if match:
+                    failure_signatures.append(match.group(1))
+                    print(f"🔍 失败签名: {match.group(1)}")
 
             if "GAME_RESULT:" in line:
                 try:
@@ -1802,6 +1953,10 @@ def run_task(task_data):
         for game_title in successful_games:
             if not report_success(email, game_title, run_id):
                 report_failures.append(game_title)
+
+        if failure_signatures and not successful_games and not is_fatal_failure:
+            if register_failure_signature(task_data, failure_signatures[-1]):
+                return
 
         if final_error_type == "cookie_invalid" and not is_fatal_failure:
             schedule_cookie_invalid_retry(task_data)
@@ -2096,6 +2251,12 @@ def main_loop():
                         status_message="周免周期已变化，旧任务已取消",
                     )
                     r.delete(f"task_lock:{context.account_ref}")
+                    task_data = None
+                    continue
+                if task_run_is_terminal(DB_PATH, run_id):
+                    # 终态任务不会被合法地重新入队；残留条目（如重启修复后仍留在队列里的）
+                    # 直接丢弃，避免同一账号被重复执行、终态被覆盖。
+                    print(f"Skip terminal task from queue: run_id={run_id}")
                     task_data = None
                     continue
                 # retry_pending 的语义统一为「重试已排期但尚未开始执行」。

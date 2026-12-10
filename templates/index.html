@@ -78,14 +78,20 @@
         .terminal-toolbar { display:flex; align-items:center; justify-content:space-between; margin-top:auto; margin-bottom:9px; color:#AEB5B2; font-size:11px; } .terminal-title { display:flex; gap:7px; align-items:center; font-family:var(--font-mono); } .clear-log { min-height:36px; padding:0 9px; border:0; color:#AEB5B2; background:transparent; font-size:11px; text-decoration:underline; text-underline-offset:3px; } .terminal { min-height:166px; max-height:260px; overflow:auto; padding:15px; border:1px solid #30363B; border-radius:var(--r-md); background:var(--ink-deep); } .terminal-text { margin:0; color:#C0CEBF; white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.7 var(--font-mono); }
 
         .library-shell, .drops-shell { border-top:1px solid var(--line); padding-top:28px; } .query-dock { display:grid; grid-template-columns:1.25fr 1.25fr auto; gap:12px; align-items:end; padding:18px; border:1px solid var(--line); border-radius:var(--r-lg); background:#202428; } .query-dock .field-label { color:#C7CCCA; } .query-dock .field-input { color:var(--text); border-color:#50575D; background:#121416; } .query-dock .field-input::placeholder { color:#717A80; } .query-dock .btn { min-width:130px; }
-        .result-header { display:flex; justify-content:space-between; align-items:center; margin:34px 0 14px; } .result-header h3 { margin:0; font-size:16px; letter-spacing:-.02em; } .count-badge { padding:3px 8px; color:#1F250E; border-radius:999px; background:var(--lime); font:11px var(--font-mono); }
+        .query-feedback { margin:14px 0 0; padding:12px 14px; border:1px solid #C8D9EC; border-left:3px solid var(--blue); border-radius:var(--r-sm); color:var(--text); background:#EFF6FF; font-size:13px; line-height:1.5; }
+        .query-feedback.is-warning { border-color:#F0D39A; border-left-color:var(--amber); color:#7C4E08; background:#FFF8EB; }
+        .query-feedback.is-error { border-color:#F2C4CD; border-left-color:var(--red); color:#922A3E; background:#FFF2F4; }
+        .result-header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin:34px 0 14px; } .result-header h3 { margin:0; font-size:16px; letter-spacing:-.02em; } .result-meta { display:flex; align-items:center; gap:8px; flex-wrap:wrap; } .query-account-badge { padding:3px 9px; color:#2C5483; border:1px solid #C9DDF2; border-radius:999px; background:#F2F8FF; font:11px var(--font-mono); max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .count-badge { padding:3px 8px; color:#1F250E; border-radius:999px; background:var(--lime); font:11px var(--font-mono); }
         .games-grid { display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:14px; } .game-card, .free-game-card { display:block; min-width:0; overflow:hidden; color:var(--text); border:1px solid var(--line); border-radius:var(--r-md); background:var(--ink-raised); text-decoration:none; transition:transform .18s ease, border-color .18s ease; } .game-card:hover, .free-game-card:hover { transform:translateY(-3px); border-color:#7695D9; } .game-cover, .free-cover { aspect-ratio:3 / 4; overflow:hidden; background:#252A2E; } .game-cover img, .free-cover img { display:block; width:100%; height:100%; object-fit:cover; } .game-info { padding:12px; } .game-name { display:-webkit-box; overflow:hidden; margin:0; -webkit-box-orient:vertical; -webkit-line-clamp:2; color:var(--text); font-size:13px; line-height:1.35; } .game-meta { display:flex; align-items:center; gap:6px; margin-top:8px; color:var(--muted); font:10px var(--font-mono); } .game-meta .state-dot { width:6px; height:6px; box-shadow:none; }
         .free-games-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:18px; } .free-game-card { border-radius:var(--r-lg); background:var(--ink-deep); } .free-cover { aspect-ratio:16 / 9; } .free-game-card .game-info { padding:16px; border-top:3px solid var(--blue); } .free-badge { display:inline-block; margin-bottom:8px; padding:4px 7px; color:#183414; border-radius:999px; background:var(--lime); font:10px var(--font-mono); letter-spacing:.04em; } .free-description { display:-webkit-box; overflow:hidden; margin:8px 0 0; -webkit-box-orient:vertical; -webkit-line-clamp:2; color:var(--muted); font-size:12px; }
         .cover-fallback { display:grid; place-items:center; width:100%; height:100%; color:#77889D; background:#20262C; } .cover-fallback svg { width:32px; height:32px; } .skeleton { min-height:230px; border:1px solid var(--line); border-radius:var(--r-md); background:linear-gradient(90deg, #1A1D20 25%, #262B2E 50%, #1A1D20 75%); background-size:200% 100%; animation:shimmer 1.3s ease-in-out infinite; } @keyframes shimmer { to { background-position:-200% 0; } }
         .empty-state { display:flex; gap:13px; align-items:flex-start; max-width:560px; margin:28px 0; padding:20px; border:1px dashed #52606A; color:var(--muted); } .empty-state svg { width:26px; height:26px; flex:0 0 auto; color:var(--blue); } .empty-state h3 { margin:0; color:var(--text); font-size:15px; } .empty-state p { margin:5px 0 0; font-size:13px; } .empty-state a { display:inline-block; margin-top:8px; color:#AFC7FF; font-weight:800; }
 
         #toast-container { position:fixed; z-index:400; right:20px; bottom:20px; display:grid; gap:9px; width:min(380px, calc(100vw - 32px)); } .toast { display:grid; grid-template-columns:8px 1fr 36px; gap:11px; align-items:center; padding:12px 8px 12px 13px; color:var(--text); border:1px solid #414A52; border-radius:var(--r-md); background:#20252A; box-shadow:0 16px 40px rgb(0 0 0 / .35); font-size:13px; animation:toast-in .18s ease-out; } .toast-marker { width:8px; height:8px; border-radius:50%; background:var(--blue); } .toast-success .toast-marker { background:var(--green); } .toast-warning .toast-marker { background:var(--amber); } .toast-error .toast-marker { background:var(--red); } .toast-close { width:36px; height:36px; border:0; color:var(--muted); background:transparent; font-size:20px; } .toast.hiding { opacity:0; transform:translateY(8px); transition:.18s ease; } @keyframes toast-in { from { opacity:0; transform:translateY(8px); } }
-        .modal-backdrop { position:fixed; inset:0; z-index:350; display:grid; place-items:center; padding:20px; background:rgb(0 0 0 / .6); } .modal-card { width:min(480px, 100%); max-height:calc(100dvh - 40px); overflow:auto; padding:28px; color:var(--dark-text); border-radius:var(--r-lg); background:var(--paper); box-shadow:0 28px 80px rgb(0 0 0 / .46); } .modal-icon { display:grid; place-items:center; width:42px; height:42px; margin-bottom:16px; color:#2452A8; border-radius:50%; background:#D8E5FF; } .modal-icon.is-warning { color:#795007; background:#FFE5AD; } .modal-icon.is-danger { color:#922D2D; background:#FFD6D4; } .modal-icon svg { width:23px; height:23px; } .modal-card h3 { margin:0; font-size:24px; letter-spacing:-.04em; } .modal-card > p { margin:7px 0 0; color:#60635D; } .modal-details { margin-top:18px; padding:14px; background:#DEDAD0; } .modal-details p { margin:0; color:#50534E; font-size:13px; } .modal-details ol { margin:10px 0 0; padding-left:18px; color:#50534E; font-size:13px; } .modal-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:20px; } .modal-actions .btn-secondary { color:#2D3034; border-color:#98978E; }
+        .modal-backdrop { position:fixed; inset:0; z-index:350; display:grid; place-items:center; padding:20px; background:rgb(0 0 0 / .6); } .modal-card { width:min(480px, 100%); max-height:calc(100dvh - 40px); overflow:auto; padding:28px; color:var(--dark-text); border-radius:var(--r-lg); background:var(--paper); box-shadow:0 28px 80px rgb(0 0 0 / .46); } .modal-icon { display:grid; place-items:center; width:42px; height:42px; margin-bottom:16px; color:#2452A8; border-radius:50%; background:#D8E5FF; } .modal-icon.is-success { color:#0B8767; background:#DFF7EF; } .modal-icon.is-warning { color:#795007; background:#FFE5AD; } .modal-icon.is-danger { color:#922D2D; background:#FFD6D4; } .modal-icon svg { width:23px; height:23px; } .modal-card h3 { margin:0; font-size:24px; letter-spacing:-.04em; } .modal-card > p { margin:7px 0 0; color:#60635D; } .modal-details { margin-top:18px; padding:14px; background:#DEDAD0; } .modal-details p { margin:0; color:#50534E; font-size:13px; } .modal-details ol { margin:10px 0 0; padding-left:18px; color:#50534E; font-size:13px; } .modal-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:20px; } .modal-actions .btn-secondary { color:#2D3034; border-color:#98978E; }
+        .precheck-list { display:grid; gap:10px; margin:0; padding:0; list-style:none; } .precheck-item { display:grid; grid-template-columns:22px 1fr; gap:10px; align-items:flex-start; padding:11px 12px; border:1px solid #CFE1F5; border-radius:var(--r-sm); background:#FFFFFF; } .precheck-badge { display:grid; place-items:center; width:22px; height:22px; border-radius:50%; color:#FFFFFF; background:#1769FF; font:700 11px var(--font-mono); } .precheck-item strong { display:block; color:#10284F; font-size:13px; } .precheck-item div span { display:block; margin-top:3px; color:#536E8D; font-size:12px; line-height:1.5; }
+        .precheck-links { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; margin-top:14px; } .precheck-links .btn { width:100%; min-height:44px; font-size:13px; }
+        @media (max-width:520px) { .precheck-links { grid-template-columns:1fr; } }
         footer { display:flex; justify-content:space-between; gap:16px; margin-top:48px; padding-top:18px; color:var(--dim); border-top:1px solid var(--line); font-size:12px; } footer a { text-decoration:none; } footer a:hover { color:var(--text); } .footer-links { display:flex; flex-wrap:wrap; gap:14px; } .mission-footer { display:none; }
 
         @media (max-width:1050px) { .masthead { grid-template-columns:1fr auto; } .nav-tabs { grid-column:1 / -1; grid-row:2; justify-self:stretch; justify-content:center; margin-bottom:18px; } .header-utility { grid-column:2; grid-row:1; } .mission-stage { grid-template-columns:1fr; } .passport { min-height:0; } .task-deck { min-height:520px; } .games-grid { grid-template-columns:repeat(4, minmax(0, 1fr)); } }
@@ -145,6 +151,75 @@
         .design-v4 .mission-footer { margin-top:48px; } .design-v4 .mission-footer-inner { gap:48px; padding:34px 52px 24px; } .design-v4 .footer-brand-block h2 { font-size:clamp(24px, 2.6vw, 32px); } .design-v4 .footer-nav-links { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; } .design-v4 .footer-nav-link { min-height:46px; padding:0 12px; } .design-v4 .footer-bottom { min-height:50px; }
         @media (max-width:720px) { .design-v4 .mission-footer { margin-top:40px; } .design-v4 .mission-footer-inner { gap:26px; padding:28px 22px 22px; } .design-v4 .footer-nav-links { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; } .design-v4 .footer-nav-link { grid-template-columns:26px minmax(0, 1fr); gap:8px; min-height:64px; padding:0 10px; } .design-v4 .footer-link-icon { width:26px; height:26px; border-radius:7px; } .design-v4 .footer-link-label { font-size:13px; line-height:1.25; } .design-v4 .footer-link-meta, .design-v4 .footer-nav-link > svg { display:none; } .design-v4 .footer-bottom { padding:16px 22px 18px; } }
         .design-v4 .footer-nav-link { grid-template-columns:28px minmax(0, 1fr) auto 14px; gap:8px; padding:0 10px; } .design-v4 .footer-link-label { white-space:nowrap; } .design-v4 .footer-nav-link > svg { width:14px; height:14px; }
+        /* V4 redesigned modal cards — layered hero, structured content body, balanced full-width footer. */
+        .modal-backdrop { padding:24px; background:rgb(14 37 72 / .50); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
+        .design-v4 .modal-card, .modal-card { width:min(520px, 100%); max-height:calc(100dvh - 48px); padding:0; overflow-x:hidden; overflow-y:auto; color:#10284F; border:1px solid #C6DBF3; border-radius:24px; background:#FFFFFF; box-shadow:0 32px 84px rgb(13 42 90 / .26), 0 4px 18px rgb(13 42 90 / .08); }
+        .modal-hero { position:relative; overflow:hidden; padding:24px 26px 20px; border-bottom:1px solid #E2EDF9; }
+        .modal-hero::before { content:""; position:absolute; right:-88px; top:-118px; width:240px; height:240px; pointer-events:none; border:1px solid rgb(23 105 255 / .14); border-radius:50%; box-shadow:0 0 0 26px rgb(23 105 255 / .035); }
+        .modal-hero.is-precheck { background:linear-gradient(135deg, #F3F8FF 0%, #E5F0FF 100%); }
+        .modal-hero.is-guide { background:linear-gradient(135deg, #EFF9FF 0%, #DFF3FF 100%); }
+        .modal-hero.is-warning { background:linear-gradient(135deg, #FFFBF2 0%, #FFF2D6 100%); border-bottom-color:#F2DFB6; }
+        .modal-hero.is-danger { background:linear-gradient(135deg, #FFF5F6 0%, #FFE6EA 100%); border-bottom-color:#F3C7D0; }
+        .modal-hero.is-success { background:linear-gradient(135deg, #0E3B82 0%, #1558B0 58%, #0E8F7B 100%); border-bottom:0; color:#FFFFFF; }
+        .modal-hero.is-success::before { border-color:rgb(255 255 255 / .24); box-shadow:0 0 0 26px rgb(255 255 255 / .055), 0 0 0 54px rgb(69 213 240 / .04); }
+        .modal-hero-top { position:relative; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }
+        .modal-hero-brand { display:flex; align-items:center; gap:12px; }
+        .modal-emblem { display:grid; place-items:center; width:42px; height:42px; flex:0 0 auto; border:1px solid #C8DDF6; border-radius:13px; color:#1359E8; background:#FFFFFF; box-shadow:0 8px 20px rgb(19 89 232 / .12); }
+        .modal-emblem svg { width:21px; height:21px; }
+        .modal-emblem.is-amber { color:#B46908; background:#FFF8E6; border-color:#F5D58E; box-shadow:0 8px 18px rgb(217 138 22 / .14); }
+        .modal-emblem.is-danger { color:#C2354E; background:#FFF0F3; border-color:#F5BFC9; box-shadow:0 8px 18px rgb(194 53 78 / .12); }
+        .modal-hero.is-success .modal-emblem { color:#6DF5D2; background:rgb(255 255 255 / .14); border-color:rgb(255 255 255 / .28); box-shadow:0 0 0 6px rgb(20 184 142 / .20); }
+        .modal-kicker { margin:0; color:#276DFF; font:700 10px/1.2 var(--font-mono); letter-spacing:.12em; text-transform:uppercase; }
+        .modal-hero.is-success .modal-kicker { color:#93F2DF; }
+        .modal-hero.is-warning .modal-kicker { color:#B46908; }
+        .modal-hero.is-danger .modal-kicker { color:#C2354E; }
+        .modal-hero h3 { position:relative; z-index:2; margin:0; color:#10284F; font-size:22px; font-weight:800; line-height:1.25; letter-spacing:-.035em; }
+        .modal-hero.is-success h3 { color:#FFFFFF; }
+        .modal-hero p { position:relative; z-index:2; margin:6px 0 0; color:#547194; font-size:13px; line-height:1.6; }
+        .modal-hero.is-success p { color:#D7ECFF; }
+        .modal-close { position:relative; z-index:2; display:grid; place-items:center; width:32px; height:32px; border:1px solid #C8DCF2; border-radius:10px; color:#4A6A8F; background:rgb(255 255 255 / .82); font-size:18px; line-height:1; cursor:pointer; transition:background .16s ease, color .16s ease, border-color .16s ease; }
+        .modal-close:hover { color:#10284F; background:#FFFFFF; border-color:#8EB6E6; }
+        .modal-hero.is-success .modal-close { color:#E3F3FF; border-color:rgb(255 255 255 / .24); background:rgb(255 255 255 / .12); }
+        .modal-hero.is-success .modal-close:hover { color:#FFFFFF; background:rgb(255 255 255 / .22); border-color:rgb(255 255 255 / .42); }
+        .modal-body { padding:22px 26px 22px; background:#FFFFFF; }
+        .modal-footer { display:grid; grid-template-columns:1fr 1.35fr; gap:10px; padding:16px 26px 22px; border-top:1px solid #E6EFFA; background:#F9FCFF; }
+        .modal-footer .btn { width:100%; min-height:46px; border-radius:12px; font-size:13px; }
+        .modal-footer .btn-primary { box-shadow:0 10px 22px rgb(19 89 232 / .22); }
+        .modal-footer .btn svg { width:16px; height:16px; }
+        .precheck-list { display:grid; gap:12px; margin:0; padding:0; list-style:none; }
+        .precheck-item { display:grid; grid-template-columns:34px minmax(0, 1fr); gap:13px; align-items:start; padding:15px 16px; border:1px solid #DAE7F7; border-radius:14px; background:#F8FBFF; transition:border-color .18s ease, background .18s ease; }
+        .precheck-item:hover { border-color:#9AC0F0; background:#F2F8FF; }
+        .precheck-badge { display:grid; place-items:center; width:34px; height:28px; border-radius:9px; color:#FFFFFF; background:linear-gradient(135deg, #276DFF, #1359E8); font:700 11px var(--font-mono); letter-spacing:.04em; box-shadow:0 6px 14px rgb(19 89 232 / .18); }
+        .precheck-item strong { display:block; color:#10284F; font-size:14px; font-weight:800; line-height:1.35; }
+        .precheck-item div span { display:block; margin-top:4px; color:#567394; font-size:12px; line-height:1.55; }
+        .guide-steps { display:grid; gap:12px; }
+        .guide-step-card { display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:14px; align-items:center; padding:15px 16px; border:1px solid #DAE7F7; border-radius:14px; background:#F8FBFF; }
+        .guide-step-head { display:flex; align-items:center; gap:8px; margin-bottom:4px; }
+        .guide-step-tag { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; color:#1359E8; background:#E3EEFF; font:700 10px var(--font-mono); letter-spacing:.04em; }
+        .guide-step-card strong { color:#10284F; font-size:14px; font-weight:800; }
+        .guide-step-card p { margin:0; color:#567394; font-size:12px; line-height:1.55; }
+        .guide-jump-btn { display:inline-flex; align-items:center; justify-content:center; gap:5px; min-height:38px; padding:0 14px; border-radius:10px; font-size:12px; font-weight:800; text-decoration:none; white-space:nowrap; transition:transform .16s ease, background .16s ease, border-color .16s ease; }
+        .guide-jump-btn svg { width:14px; height:14px; }
+        .guide-jump-btn.is-primary { color:#FFFFFF; background:#1359E8; box-shadow:0 6px 14px rgb(19 89 232 / .20); }
+        .guide-jump-btn.is-primary:hover { background:#0F48BD; transform:translateY(-1px); }
+        .guide-jump-btn.is-outline { color:#1359E8; border:1px solid #A9C8F2; background:#FFFFFF; }
+        .guide-jump-btn.is-outline:hover { border-color:#1359E8; background:#EFF6FF; transform:translateY(-1px); }
+        .guide-tip { display:flex; align-items:center; gap:9px; margin-top:12px; padding:11px 14px; border:1px dashed #B9D4F2; border-radius:12px; color:#47688D; background:#FCFDFE; font-size:12px; line-height:1.5; }
+        .guide-tip svg { width:16px; height:16px; flex:0 0 auto; color:#14B88E; }
+        .success-passport { padding:16px 18px; border:1px solid #D3E4F6; border-radius:16px; background:linear-gradient(180deg, #F9FCFF 0%, #F1F7FF 100%); }
+        .success-passport-row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+        .success-email-label { display:block; color:#6783A3; font-size:11px; font-weight:700; margin-bottom:3px; }
+        .success-email-value { display:block; color:#10284F; font-size:16px; font-weight:800; word-break:break-all; }
+        .success-pill { display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border:1px solid #A9E8D6; border-radius:999px; color:#0B7A5D; background:#E6FAF4; font-size:11px; font-weight:800; white-space:nowrap; }
+        .success-pill .state-dot { width:6px; height:6px; box-shadow:none; }
+        .success-game-row { margin-top:12px; padding-top:12px; border-top:1px dashed #C7DCF2; }
+        .success-perks { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; margin-top:14px; }
+        .success-perk { display:flex; align-items:center; gap:8px; padding:10px 12px; border:1px solid #E3EEF9; border-radius:12px; background:#FFFFFF; color:#47688D; font-size:12px; font-weight:700; }
+        .success-perk svg { width:16px; height:16px; flex:0 0 auto; color:#1359E8; }
+        .error-steps-box { margin-top:14px; padding:14px 16px; border:1px solid #E3EEF9; border-radius:14px; background:#F8FBFF; }
+        .error-steps-box .field-label { margin:0 0 8px; }
+        .error-steps-box ol { margin:0; padding-left:18px; color:#496C8D; font-size:13px; line-height:1.65; }
+        @media (max-width:520px) { .modal-hero { padding:20px 20px 18px; } .modal-body { padding:18px 20px; } .modal-footer { grid-template-columns:1fr; padding:14px 20px 18px; } .guide-step-card { grid-template-columns:1fr; } .guide-jump-btn { width:100%; } .success-perks { grid-template-columns:1fr; } }
     </style>
 </head>
 <body>
@@ -206,9 +281,10 @@
 
             <section id="view-query" class="tab-content hidden" role="tabpanel" aria-labelledby="tab-query">
                 <div class="view-lead"><div><p class="eyebrow">Collection / game library</p><h2>找回这台自动驾驶<br>为你收下的每一份礼物。</h2><p>输入托管账号凭据，查看系统记录的游戏与领取日期。</p></div><div class="lead-note"><strong>LIBRARY VIEW</strong>封面是主角；领取日期和商店入口被收束为辅助索引。</div></div>
-                <div class="library-shell"><form class="query-dock" novalidate onsubmit="doQuery(); return false;"><div class="field-group"><label class="field-label" for="q_email">Epic 邮箱</label><input id="q_email" class="field-input" type="email" autocomplete="username" placeholder="name@example.com" required></div><div class="field-group"><label class="field-label" for="q_password">Epic 密码</label><input id="q_password" class="field-input" type="password" autocomplete="current-password" placeholder="用于身份确认"></div><button id="btn-query" class="btn btn-primary" type="submit">打开资产库</button></form>
+                <div class="library-shell"><form class="query-dock" novalidate onsubmit="doQuery(); return false;"><div class="field-group"><label class="field-label" for="q_email">Epic 邮箱</label><input id="q_email" class="field-input" type="email" autocomplete="username" placeholder="name@example.com" required></div><div class="field-group"><label class="field-label" for="q_password">Epic 密码</label><div class="password-field"><input id="q_password" class="field-input" type="password" autocomplete="current-password" placeholder="用于身份确认"><button type="button" class="password-toggle" onclick="togglePwd('q_password', this)" title="显示密码" aria-label="显示密码"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm6 0c-1.5 4-4.5 6-9 6s-7.5-2-9-6c1.5-4 4.5-6 9-6s7.5 2 9 6Z"></path></svg></button></div></div><button id="btn-query" class="btn btn-primary" type="submit">打开资产库</button></form>
+                    <div id="query-feedback" class="query-feedback hidden" role="alert"></div>
                     <div id="skeleton-grid" class="games-grid hidden" aria-label="正在加载资产"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
-                    <div id="query-result-area" class="hidden"><div class="result-header"><h3>已入库游戏</h3><span id="log-count" class="count-badge">0</span></div><div id="games-grid" class="games-grid"></div><div id="empty-msg" class="empty-state hidden"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M3 6.5C5 5.5 7 5 9 6s3 1 3 1 1-1 3-1 4 0 6 1v11c-2-1-4-1.5-6-.5s-3 1-3 1-1-1-3-1-4-.5-6 .5v-11Z"></path></svg><div><h3>暂未记录资产</h3><p>先在控制台完成账号托管，领取记录会显示在这里。</p></div></div></div>
+                    <div id="query-result-area" class="hidden"><div class="result-header"><h3>已入库游戏</h3><div class="result-meta"><span id="query-account-label" class="query-account-badge hidden"></span><span id="log-count" class="count-badge">0</span></div></div><div id="games-grid" class="games-grid"></div><div id="empty-msg" class="empty-state hidden"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M3 6.5C5 5.5 7 5 9 6s3 1 3 1 1-1 3-1 4 0 6 1v11c-2-1-4-1.5-6-.5s-3 1-3 1-1-1-3-1-4-.5-6 .5v-11Z"></path></svg><div><h3>暂未记录资产</h3><p>先在控制台完成账号托管，领取记录会显示在这里。</p></div></div></div>
                 </div>
             </section>
 
@@ -238,14 +314,141 @@
         </footer>
     </div>
 
-    <div id="success-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="success-modal-title" aria-describedby="success-modal-desc"><div class="modal-card" tabindex="-1"><div class="modal-icon"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m5 13 4 4L19 7"></path></svg></div><h3 id="success-modal-title">领取成功</h3><p id="success-modal-desc">游戏已确认加入该账号资产。</p><div class="modal-details"><span class="field-hint">本次新增资产</span><strong id="modal-game-name">Unknown Game</strong></div><div class="modal-actions"><a id="modal-game-link" class="btn btn-primary" href="https://store.epicgames.com/" target="_blank" rel="noopener noreferrer">前往 Epic 商店查看</a><button type="button" class="btn btn-secondary" onclick="closeModal()">关闭</button></div></div></div>
-    <div id="error-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="error-modal-title" aria-describedby="error-modal-desc"><div class="modal-card" tabindex="-1"><div id="error-modal-icon" class="modal-icon is-warning"></div><h3 id="error-modal-title">需要您帮忙操作一下</h3><div class="modal-details"><p id="error-modal-desc">这个账号需要先完成 Epic 的必要操作。</p><div id="error-modal-steps"><p class="field-label" style="margin-top:14px">请按以下步骤操作：</p><ol><li>打开 <a href="https://www.epicgames.com" target="_blank" rel="noopener noreferrer">Epic 官网</a> 并登录。</li><li>按页面提示完成服务协议、解锁或验证码等操作。</li><li>完成后返回控制台重新提交托管。</li></ol></div></div><div class="modal-actions"><a class="btn btn-primary" href="https://www.epicgames.com" target="_blank" rel="noopener noreferrer">前往 Epic 官网</a><button type="button" class="btn btn-secondary" onclick="closeErrorModal()">我知道了</button></div></div></div>
+    <div id="success-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="success-modal-title" aria-describedby="success-modal-desc">
+        <div class="modal-card" tabindex="-1">
+            <div class="modal-hero is-success">
+                <div class="modal-hero-top">
+                    <div class="modal-hero-brand">
+                        <div class="modal-emblem"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="m5 13 4 4L19 7"></path></svg></div>
+                        <p class="modal-kicker">AUTOPILOT ACTIVE</p>
+                    </div>
+                    <button type="button" class="modal-close" onclick="closeModal(false)" aria-label="关闭弹窗">&times;</button>
+                </div>
+                <h3 id="success-modal-title">恭喜，账号托管成功！</h3>
+                <p id="success-modal-desc">账号已通过登录验证并接入自动领取队列，后续每周免费游戏将自动入库。</p>
+            </div>
+            <div class="modal-body">
+                <div class="success-passport">
+                    <div class="success-passport-row">
+                        <div>
+                            <span class="success-email-label">已托管账号</span>
+                            <strong id="modal-account-email" class="success-email-value">--</strong>
+                        </div>
+                        <span class="success-pill"><span class="state-dot" aria-hidden="true"></span>自动领取已开启</span>
+                    </div>
+                    <div id="modal-game-wrap" class="success-game-row hidden">
+                        <span class="success-email-label">本次确认资产</span>
+                        <strong id="modal-game-name" style="color:#10284F;font-size:14px"></strong>
+                    </div>
+                </div>
+                <div class="success-perks">
+                    <div class="success-perk"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 6v6l4 2m6-2a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z"></path></svg><span>每周四晚自动检测领取</span></div>
+                    <div class="success-perk"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 6.5C6 5.5 8 5 10 6s2 1 2 1 0 0 2-1 4-.5 6 .5v11c-2-1-4-1.5-6-.5s-2 1-2 1 0 0-2-1-4-.5-6 .5v-11Z"></path></svg><span>随时在「资产」页查库</span></div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" onclick="closeModal(false)">我知道了</button>
+                <button type="button" class="btn btn-primary" onclick="closeModal(true)"><span>查看我的资产库</span><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14m-6-6 6 6-6 6"></path></svg></button>
+            </div>
+        </div>
+    </div>
+
+    <div id="error-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="error-modal-title" aria-describedby="error-modal-desc">
+        <div class="modal-card" tabindex="-1">
+            <div id="error-modal-hero" class="modal-hero is-warning">
+                <div class="modal-hero-top">
+                    <div class="modal-hero-brand">
+                        <div id="error-modal-icon" class="modal-emblem is-amber"></div>
+                        <p class="modal-kicker">ACTION REQUIRED</p>
+                    </div>
+                    <button type="button" class="modal-close" onclick="closeErrorModal()" aria-label="关闭弹窗">&times;</button>
+                </div>
+                <h3 id="error-modal-title">需要您帮忙操作一下</h3>
+            </div>
+            <div class="modal-body">
+                <p id="error-modal-desc" style="margin:0;color:#496C8D;font-size:13px;line-height:1.65">这个账号需要先完成 Epic 的必要操作。</p>
+                <div id="error-modal-steps" class="error-steps-box">
+                    <p class="field-label">请按以下步骤操作：</p>
+                    <ol><li>打开 <a href="https://www.epicgames.com" target="_blank" rel="noopener noreferrer">Epic 官网</a> 并登录。</li><li>按页面提示完成服务协议、解锁或验证码等操作。</li><li>完成后返回控制台重新提交托管。</li></ol>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" onclick="closeErrorModal()">我知道了</button>
+                <a class="btn btn-primary" href="https://www.epicgames.com" target="_blank" rel="noopener noreferrer">前往 Epic 官网</a>
+            </div>
+        </div>
+    </div>
+
+    <div id="precheck-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="precheck-modal-title" aria-describedby="precheck-modal-desc">
+        <div class="modal-card" tabindex="-1">
+            <div id="precheck-step-ask">
+                <div class="modal-hero is-precheck">
+                    <div class="modal-hero-top">
+                        <div class="modal-hero-brand">
+                            <div class="modal-emblem is-amber"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9" d="M12 3 4 6.5v5.2c0 4.7 3.4 8.7 8 9.8 4.6-1.1 8-5.1 8-9.8V6.5L12 3Z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9" d="m9.2 12.2 2 2 3.8-4.2"></path></svg></div>
+                            <p class="modal-kicker">PRE-FLIGHT CHECK · 01</p>
+                        </div>
+                        <button type="button" class="modal-close" onclick="closePrecheckModal()" aria-label="关闭弹窗">&times;</button>
+                    </div>
+                    <h3 id="precheck-modal-title">托管前请先确认</h3>
+                    <p id="precheck-modal-desc">为确保自动领取顺利通过且不影响主号安全，请核对以下两项条件：</p>
+                </div>
+                <div class="modal-body">
+                    <ul class="precheck-list">
+                        <li class="precheck-item"><span class="precheck-badge">01</span><div><strong>这是专门用于周免的新注册 Epic 账号吗？</strong><span>建议使用独立注册的小号托管，与常用主号和消费资产完全隔离。</span></div></li>
+                        <li class="precheck-item"><span class="precheck-badge">02</span><div><strong>该账号是否已经关闭了两步验证（2FA）？</strong><span>开启邮箱 / 验证器 / 短信双重认证会导致自动登录被验证码拦截。</span></div></li>
+                    </ul>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" onclick="showPrecheckGuide()">否，先看怎么操作</button>
+                    <button type="button" class="btn btn-primary" onclick="confirmPrecheckAndSubmit()"><span>是，均已确认并继续</span><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14m-6-6 6 6-6 6"></path></svg></button>
+                </div>
+            </div>
+            <div id="precheck-step-guide" class="hidden">
+                <div class="modal-hero is-guide">
+                    <div class="modal-hero-top">
+                        <div class="modal-hero-brand">
+                            <div class="modal-emblem"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9" d="M12 6.5v11m5.5-5.5h-11"></path><circle cx="12" cy="12" r="9" stroke-width="1.8"></circle></svg></div>
+                            <p class="modal-kicker">SETUP GUIDE · 02</p>
+                        </div>
+                        <button type="button" class="modal-close" onclick="closePrecheckModal()" aria-label="关闭弹窗">&times;</button>
+                    </div>
+                    <h3>请先完成这两步准备</h3>
+                    <p>直接点击右侧按钮前往 Epic 官方页面处理，完成后回来提交即可：</p>
+                </div>
+                <div class="modal-body">
+                    <div class="guide-steps">
+                        <div class="guide-step-card">
+                            <div>
+                                <div class="guide-step-head"><span class="guide-step-tag">STEP 01</span><strong>注册专用 Epic 新账号</strong></div>
+                                <p>用空闲邮箱注册独立小号专门领周免（已有小号可直接跳过）。</p>
+                            </div>
+                            <a class="guide-jump-btn is-primary" href="https://www.epicgames.com/id/register" target="_blank" rel="noopener noreferrer"><span>一键注册</span><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 17 17 7M9 7h8v8"></path></svg></a>
+                        </div>
+                        <div class="guide-step-card">
+                            <div>
+                                <div class="guide-step-head"><span class="guide-step-tag">STEP 02</span><strong>关闭两步验证（2FA）</strong></div>
+                                <p>登录后进入「密码与安全」，将邮箱 / 验证器 / 短信双重认证关闭。</p>
+                            </div>
+                            <a class="guide-jump-btn is-outline" href="https://www.epicgames.com/account/password" target="_blank" rel="noopener noreferrer"><span>一键关闭</span><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 17 17 7M9 7h8v8"></path></svg></a>
+                        </div>
+                    </div>
+                    <div class="guide-tip"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m5 13 4 4L19 7"></path></svg><span>两步完成后回到本页面，输入该账号邮箱密码并点击「启动引擎」即可。</span></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" onclick="showPrecheckAsk()">返回上一步</button>
+                    <button type="button" class="btn btn-primary" onclick="closePrecheckModal()">我知道了，去准备</button>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <script>
         {% raw %}
         let pollTimer = null; let pollStartedAt = 0, pollFailures = 0, pollBusy = false;
         let activeTask = null;
         let accountAccessToken = '';
+        let accountAccessTokenEmail = '';
         let lastModalFocus = null;
         let activeModal = null;
         let lobbyTimer = null; let lobbyBusy = false; let logUserCleared = false;
@@ -346,13 +549,21 @@
                     scheduleLobbyPoll(200);
                 }
             });
-            document.getElementById('success-modal').addEventListener('click', event => { if (event.target.id === 'success-modal') closeModal(); });
+            document.getElementById('success-modal').addEventListener('click', event => { if (event.target.id === 'success-modal') closeModal(false); });
+            document.getElementById('error-modal').addEventListener('click', event => { if (event.target.id === 'error-modal') closeErrorModal(); });
+            document.getElementById('precheck-modal').addEventListener('click', event => { if (event.target.id === 'precheck-modal') closePrecheckModal(); });
             document.addEventListener('keydown', handleGlobalKeydown);
             document.querySelector('.nav-tabs').addEventListener('keydown', event => {
                 if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
                 event.preventDefault(); const tabs = [...document.querySelectorAll('[role="tab"]')]; const current = tabs.indexOf(document.activeElement); let next = current;
                 if (event.key === 'ArrowRight') next = (current + 1) % tabs.length; if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length; if (event.key === 'Home') next = 0; if (event.key === 'End') next = tabs.length - 1;
                 tabs[next].focus(); tabs[next].click();
+            });
+            document.getElementById('q_email')?.addEventListener('input', () => {
+                const current = normalizeEmailInput(document.getElementById('q_email').value);
+                if (current !== accountAccessTokenEmail) {
+                    setQueryFeedback('');
+                }
             });
             window.setTimeout(() => document.getElementById('page-loader')?.classList.add('fade-out'), 80);
         });
@@ -387,8 +598,117 @@
         function togglePwd(id, button) { const input=document.getElementById(id); const reveal=input.type==='password'; input.type=reveal?'text':'password'; button.title=reveal?'隐藏密码':'显示密码'; button.setAttribute('aria-label',button.title); }
         function updateTaskSteps(message, result='') { const text=String(message || '').toLowerCase(); let current=1; if (/(验证|登录|验证码|captcha|browser)/.test(text)) current=2; if (/(领取|保存|入库|claim|succeed)/.test(text)) current=3; document.querySelectorAll('.task-step').forEach(step => { const index=Number(step.dataset.step); step.classList.toggle('is-active',index===current && !['failed','manual_required'].includes(result)); step.classList.toggle('is-complete',index<current || (result==='succeeded' && index<=current)); }); }
         function setDepositBusy(busy) { const form=document.getElementById('deposit-form'); const button=document.getElementById('btn-deposit'); form.classList.toggle('is-busy',busy); form.querySelectorAll('input,button').forEach(el => { el.disabled=busy; }); button.setAttribute('aria-busy',String(busy)); button.innerHTML=busy ? '<span class="loader-mark" style="width:16px;height:16px;border-width:2px"></span><span>正在启动…</span>' : START_BUTTON_HTML; }
-        async function startVerify() { const email=document.getElementById('d_email').value; const password=document.getElementById('d_password').value; if (!email || !password) { showToast('请输入邮箱和密码','warning'); return; } saveRememberedEmail(email); setDepositBusy(true); logUserCleared=false; if (lobbyTimer) clearTimeout(lobbyTimer); document.getElementById('task-panel-title').textContent='当前任务'; document.getElementById('task-summary-text').textContent='正在提交账号并准备浏览器环境。'; renderTerminal('> 正在提交账号并准备浏览器环境。'); updateTaskSteps('提交账号'); try { const res=await axios.post('/api/deposit',{email,password}); if (res.data.status !== 'queued') { showToast(res.data.msg,['busy','degraded'].includes(res.data.status)?'warning':'error'); renderTerminal(`> ${res.data.msg}`); resetUI(); return; } activeTask={id:res.data.task_id,token:res.data.access_token}; document.getElementById('d_password').value=''; showToast(res.data.msg,'success'); renderTerminal(`> ${res.data.msg}`); pollStartedAt=Date.now(); pollFailures=0; pollBusy=false; pollTimer=window.setInterval(checkStatus,1500); checkStatus(); } catch (error) { showToast(error.response?.data?.msg || '任务提交失败','error'); resetUI(); } }
-        async function deleteAccount() { const email=document.getElementById('d_email').value; const password=document.getElementById('d_password').value; if (!email || !password) { showToast('请输入账号密码确认身份','warning'); return; } if (!window.confirm('确定停止托管并删除该账号的本地登录信息吗？此操作不会删除 Epic 账号，但需要重新提交密码才能再次托管。')) return; try { const session=await axios.post('/api/session',{email,password}); const res=await axios.post('/api/delete_account',{}, {headers:{Authorization:`Bearer ${session.data.access_token}`}}); showToast(res.data.msg,res.data.status==='success'?'success':'error'); if (res.data.status==='success') { document.getElementById('d_email').value=''; document.getElementById('d_password').value=''; localStorage.removeItem('remembered_email'); document.getElementById('remember_email').checked=false; fetchSystemStats(); } } catch { showToast('删除失败','error'); } }
+        const PRECHECK_STORAGE_KEY = 'confirmed_deposit_emails';
+        function getConfirmedDepositEmails() {
+            try {
+                const raw = JSON.parse(localStorage.getItem(PRECHECK_STORAGE_KEY) || '[]');
+                return Array.isArray(raw) ? raw.map(normalizeEmailInput).filter(Boolean) : [];
+            } catch {
+                return [];
+            }
+        }
+        function hasConfirmedDepositPrecheck(email) {
+            const norm = normalizeEmailInput(email);
+            return Boolean(norm && getConfirmedDepositEmails().includes(norm));
+        }
+        function markDepositPrecheckConfirmed(email) {
+            const norm = normalizeEmailInput(email);
+            if (!norm) return;
+            const list = getConfirmedDepositEmails();
+            if (!list.includes(norm)) {
+                list.push(norm);
+                try { localStorage.setItem(PRECHECK_STORAGE_KEY, JSON.stringify(list)); } catch {}
+            }
+        }
+        function clearDepositPrecheckConfirmed(email) {
+            const norm = normalizeEmailInput(email);
+            if (!norm) return;
+            const next = getConfirmedDepositEmails().filter(item => item !== norm);
+            try { localStorage.setItem(PRECHECK_STORAGE_KEY, JSON.stringify(next)); } catch {}
+        }
+        function openPrecheckModal() {
+            showPrecheckAsk();
+            openModal('precheck-modal');
+        }
+        function showPrecheckGuide() {
+            document.getElementById('precheck-step-ask').classList.add('hidden');
+            document.getElementById('precheck-step-guide').classList.remove('hidden');
+            document.querySelector('#precheck-modal .modal-card')?.focus();
+        }
+        function showPrecheckAsk() {
+            document.getElementById('precheck-step-guide').classList.add('hidden');
+            document.getElementById('precheck-step-ask').classList.remove('hidden');
+        }
+        function closePrecheckModal() { closeActiveModal('precheck-modal'); }
+        function confirmPrecheckAndSubmit() {
+            closePrecheckModal();
+            executeStartVerify();
+        }
+        async function startVerify() {
+            const emailInput = document.getElementById('d_email');
+            const passwordInput = document.getElementById('d_password');
+            const email = normalizeEmailInput(emailInput.value);
+            const password = passwordInput.value;
+            if (!email || !password) { showToast('请输入邮箱和密码', 'warning'); return; }
+            if (!isValidEmailInput(email)) { showToast('请输入有效的 Epic 邮箱地址', 'warning'); emailInput.focus(); return; }
+            emailInput.value = email;
+            if (!hasConfirmedDepositPrecheck(email)) {
+                openPrecheckModal();
+                return;
+            }
+            await executeStartVerify();
+        }
+        async function executeStartVerify() {
+            const email = normalizeEmailInput(document.getElementById('d_email').value);
+            const password = document.getElementById('d_password').value;
+            if (!email || !password) { showToast('请输入邮箱和密码', 'warning'); return; }
+            saveRememberedEmail(email);
+            setDepositBusy(true);
+            logUserCleared = false;
+            if (lobbyTimer) clearTimeout(lobbyTimer);
+            document.getElementById('task-panel-title').textContent = '当前任务';
+            document.getElementById('task-summary-text').textContent = '正在提交账号并准备浏览器环境。';
+            renderTerminal('> 正在提交账号并准备浏览器环境。');
+            updateTaskSteps('提交账号');
+            try {
+                const res = await axios.post('/api/deposit', { email, password });
+                if (res.data.status !== 'queued') {
+                    showToast(res.data.msg, ['busy', 'degraded'].includes(res.data.status) ? 'warning' : 'error');
+                    renderTerminal(`> ${res.data.msg}`);
+                    resetUI();
+                    return;
+                }
+                markDepositPrecheckConfirmed(email);
+                activeTask = { id: res.data.task_id, token: res.data.access_token };
+                document.getElementById('d_password').value = '';
+                showToast(res.data.msg, 'success');
+                renderTerminal(`> ${res.data.msg}`);
+                pollStartedAt = Date.now();
+                pollFailures = 0;
+                pollBusy = false;
+                pollTimer = window.setInterval(checkStatus, 1500);
+                checkStatus();
+            } catch (error) {
+                showToast(error.response?.data?.msg || '任务提交失败', 'error');
+                resetUI();
+            }
+        }
+        function clearAccountSession() { accountAccessToken = ''; accountAccessTokenEmail = ''; }
+        function normalizeEmailInput(value) { return String(value ?? '').trim().toLowerCase(); }
+        function isValidEmailInput(value) { return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(value); }
+        function setQueryFeedback(message, tone = 'info') {
+            const box = document.getElementById('query-feedback');
+            if (!box) return;
+            if (!message) {
+                box.className = 'query-feedback hidden';
+                box.textContent = '';
+                return;
+            }
+            const toneClass = tone === 'error' ? 'is-error' : tone === 'warning' ? 'is-warning' : '';
+            box.className = `query-feedback${toneClass ? ' ' + toneClass : ''}`;
+            box.textContent = String(message);
+        }
+        async function deleteAccount() { const email=document.getElementById('d_email').value; const password=document.getElementById('d_password').value; if (!email || !password) { showToast('请输入账号密码确认身份','warning'); return; } if (!window.confirm('确定停止托管并删除该账号的本地登录信息吗？此操作不会删除 Epic 账号，但需要重新提交密码才能再次托管。')) return; try { const session=await axios.post('/api/session',{email,password}); const res=await axios.post('/api/delete_account',{}, {headers:{Authorization:`Bearer ${session.data.access_token}`}}); showToast(res.data.msg,res.data.status==='success'?'success':'error'); if (res.data.status==='success') { clearDepositPrecheckConfirmed(email); document.getElementById('d_email').value=''; document.getElementById('d_password').value=''; clearAccountSession(); setQueryFeedback(''); localStorage.removeItem('remembered_email'); document.getElementById('remember_email').checked=false; fetchSystemStats(); } } catch { showToast('删除失败','error'); } }
         async function checkStatus() { if (!activeTask) return;
             // setInterval 不等上一次 await 返回，请求慢于 1.5 秒时会不断堆叠。
             if (pollBusy) return;
@@ -398,7 +718,7 @@
                 clearInterval(pollTimer); showToast('任务状态查询超时，请刷新页面确认结果','warning',6000); resetUI(); return;
             }
             pollBusy=true;
-            try { const res=await axios.get(`/api/tasks/${encodeURIComponent(activeTask.id)}`,{headers:{Authorization:`Bearer ${activeTask.token}`}}); const logs=Array.isArray(res.data.logs)?res.data.logs:[]; if (logs.length) { renderTerminal(logs.join('\n')); } else if (res.data.msg) { renderTerminal(`> ${res.data.msg}`); } document.getElementById('task-summary-text').textContent=res.data.msg; updateTaskSteps(res.data.msg,res.data.status); if (res.data.status==='succeeded') { clearInterval(pollTimer); try { const confirmed=await axios.post('/api/confirm_success',{task_id:activeTask.id},{headers:{Authorization:`Bearer ${activeTask.token}`}}); accountAccessToken=confirmed.data.access_token; showModal((res.data.games||[]).filter(game=>['claimed','owned'].includes(game.status)).map(game=>game.title).join('、') || 'Epic Free Game'); showToast('任务完成！','success'); } catch { showToast('领取成功，但账号保存失败，请重新提交一次','warning',6000); } resetUI(); fetchSystemStats(); } else if (res.data.status==='manual_required' || res.data.status==='failed') { clearInterval(pollTimer); showErrorModal(res.data.error_type || (res.data.status==='failed'?'unknown':'captcha_manual_required'),res.data.hint); resetUI(); }
+            try { const res=await axios.get(`/api/tasks/${encodeURIComponent(activeTask.id)}`,{headers:{Authorization:`Bearer ${activeTask.token}`}}); const logs=Array.isArray(res.data.logs)?res.data.logs:[]; if (logs.length) { renderTerminal(logs.join('\n')); } else if (res.data.msg) { renderTerminal(`> ${res.data.msg}`); } document.getElementById('task-summary-text').textContent=res.data.msg; updateTaskSteps(res.data.msg,res.data.status); if (res.data.status==='succeeded') { clearInterval(pollTimer); try { const confirmed=await axios.post('/api/confirm_success',{task_id:activeTask.id},{headers:{Authorization:`Bearer ${activeTask.token}`}}); accountAccessToken=confirmed.data.access_token; accountAccessTokenEmail=normalizeEmailInput(document.getElementById('d_email').value); const claimedGames=(res.data.games||[]).filter(game=>['claimed','owned'].includes(game.status)).map(game=>game.title).filter(Boolean); showModal({email:accountAccessTokenEmail,games:claimedGames}); showToast('恭喜，账号托管成功！','success'); } catch { showToast('验证通过，但账号保存失败，请重新提交一次','warning',6000); } resetUI(); fetchSystemStats(); } else if (res.data.status==='manual_required' || res.data.status==='failed') { clearInterval(pollTimer); showErrorModal(res.data.error_type || (res.data.status==='failed'?'unknown':'captcha_manual_required'),res.data.hint); resetUI(); }
             // deferred = worker 已把任务放进延迟重试队列。此前没有这个分支，
             // 状态既不是 succeeded 也不是 failed，定时器永不清除、页面无限轮询。
             else if (res.data.status==='deferred') { clearInterval(pollTimer); showToast(res.data.msg || '已安排稍后自动重试，可以关闭页面','info',8000); resetUI(); }
@@ -411,12 +731,149 @@
         function resetUI() { if (pollTimer) { clearInterval(pollTimer); pollTimer=null; } activeTask=null; setDepositBusy(false); scheduleLobbyPoll(1000); }
         function openModal(id) { const modal=document.getElementById(id); lastModalFocus=document.activeElement; activeModal=modal; modal.classList.remove('hidden'); window.setTimeout(() => modal.querySelector('.modal-card')?.focus(),0); }
         function closeActiveModal(id) { const modal=document.getElementById(id); modal.classList.add('hidden'); if (activeModal===modal) activeModal=null; lastModalFocus?.focus?.(); }
-        function showModal(gameName) { document.getElementById('modal-game-name').textContent=gameName; document.getElementById('modal-game-link').href=`https://store.epicgames.com/zh-CN/browse?q=${encodeURIComponent(gameName)}&sortBy=relevancy`; openModal('success-modal'); }
-        function closeModal() { closeActiveModal('success-modal'); switchTab('query'); if (document.getElementById('d_email').value) { document.getElementById('q_email').value=document.getElementById('d_email').value; doQuery(); } }
-        function showErrorModal(errorType, hint) { const config=ERROR_CONFIGS[errorType] || ERROR_CONFIGS.unknown; document.getElementById('error-modal-title').textContent=config.title; document.getElementById('error-modal-desc').textContent=hint || config.desc; const icon=document.getElementById('error-modal-icon'); icon.className=`modal-icon ${config.tone==='danger'?'is-danger':'is-warning'}`; icon.innerHTML=`<svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8">${ICONS[config.icon] || ICONS.warning}</svg>`; document.getElementById('error-modal-steps').classList.toggle('hidden',!config.steps); openModal('error-modal'); }
+        function showModal({ email = '', games = [] } = {}) {
+            document.getElementById('modal-account-email').textContent = email || '当前账号';
+            const gameWrap = document.getElementById('modal-game-wrap');
+            const gameName = document.getElementById('modal-game-name');
+            if (Array.isArray(games) && games.length) {
+                gameName.textContent = games.join('、');
+                gameWrap.classList.remove('hidden');
+            } else {
+                gameName.textContent = '';
+                gameWrap.classList.add('hidden');
+            }
+            openModal('success-modal');
+        }
+        function closeModal(goToQuery = false) {
+            closeActiveModal('success-modal');
+            if (goToQuery) {
+                switchTab('query');
+                const email = normalizeEmailInput(accountAccessTokenEmail || document.getElementById('d_email').value);
+                if (email) {
+                    document.getElementById('q_email').value = email;
+                    doQuery();
+                }
+            }
+        }
+        function showErrorModal(errorType, hint) { const config=ERROR_CONFIGS[errorType] || ERROR_CONFIGS.unknown; document.getElementById('error-modal-title').textContent=config.title; document.getElementById('error-modal-desc').textContent=hint || config.desc; const hero=document.getElementById('error-modal-hero'); if (hero) hero.className=`modal-hero ${config.tone==='danger'?'is-danger':'is-warning'}`; const icon=document.getElementById('error-modal-icon'); icon.className=`modal-emblem ${config.tone==='danger'?'is-danger':'is-amber'}`; icon.innerHTML=`<svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8">${ICONS[config.icon] || ICONS.warning}</svg>`; document.getElementById('error-modal-steps').classList.toggle('hidden',!config.steps); openModal('error-modal'); }
         function closeErrorModal() { closeActiveModal('error-modal'); }
-        function handleGlobalKeydown(event) { if (!activeModal) return; if (event.key==='Escape') { event.preventDefault(); activeModal.id==='success-modal'?closeModal():closeErrorModal(); return; } if (event.key!=='Tab') return; const focusable=[...activeModal.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),[tabindex]:not([tabindex="-1"])')].filter(el => !el.hidden); if (!focusable.length) return; const first=focusable[0], last=focusable.at(-1); if (event.shiftKey && document.activeElement===first) { event.preventDefault(); last.focus(); } else if (!event.shiftKey && document.activeElement===last) { event.preventDefault(); first.focus(); } }
-        async function doQuery() { const email=document.getElementById('q_email').value; const password=document.getElementById('q_password').value; const button=document.getElementById('btn-query'); if (!email || (!password && !accountAccessToken)) { showToast('请输入邮箱和密码','warning'); return; } button.disabled=true; button.setAttribute('aria-busy','true'); button.textContent='正在打开资产库…'; document.getElementById('skeleton-grid').classList.remove('hidden'); document.getElementById('query-result-area').classList.add('hidden'); try { if (password || !accountAccessToken) { const session=await axios.post('/api/session',{email,password}); accountAccessToken=session.data.access_token; document.getElementById('q_password').value=''; } const res=await axios.post('/api/query',{}, {headers:{Authorization:`Bearer ${accountAccessToken}`}}); document.getElementById('skeleton-grid').classList.add('hidden'); if (res.data.status==='success') { const logs=Array.isArray(res.data.data)?res.data.data:[]; const grid=document.getElementById('games-grid'); document.getElementById('query-result-area').classList.remove('hidden'); document.getElementById('log-count').textContent=logs.length; document.getElementById('empty-msg').classList.toggle('hidden',logs.length!==0); grid.innerHTML=logs.map(log => { const title=escapeHtml(log.game || '未知游戏'); const image=safeHttpUrl(log.image); const date=escapeHtml(String(log.time || '').split(' ')[0] || '已记录'); const url=`https://store.epicgames.com/zh-CN/browse?q=${encodeURIComponent(log.game || '')}&sortBy=relevancy`; return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="game-card" aria-label="在 Epic 商店查看 ${title}"><div class="game-cover">${image?`<img src="${escapeHtml(image)}" alt="${title}" loading="lazy" onerror="this.replaceWith(document.createRange().createContextualFragment(fallbackCover()))">`:fallbackCover()}</div><div class="game-info"><h3 class="game-name">${title}</h3><span class="game-meta"><span class="state-dot" aria-hidden="true"></span>${date}</span></div></a>`; }).join(''); showToast(`找到 ${logs.length} 个游戏`,'success'); } } catch (error) { document.getElementById('skeleton-grid').classList.add('hidden'); if (error.response?.status===401) { accountAccessToken=''; showToast(password ? '邮箱或密码与托管信息不匹配；若已修改 Epic 密码，请重新托管账号。' : '资产查询会话已失效，请重新输入密码后再试。','error',6000); } else if (error.response) { showToast('资产查询服务暂时不可用，请稍后重试。','error'); } else { showToast('无法连接资产服务，请检查网络后重试。','error'); } } finally { button.disabled=false; button.setAttribute('aria-busy','false'); button.textContent='打开资产库'; } }
+        function handleGlobalKeydown(event) { if (!activeModal) return; if (event.key==='Escape') { event.preventDefault(); if (activeModal.id==='success-modal') closeModal(false); else if (activeModal.id==='precheck-modal') closePrecheckModal(); else closeErrorModal(); return; } if (event.key!=='Tab') return; const focusable=[...activeModal.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),[tabindex]:not([tabindex="-1"])')].filter(el => !el.hidden && el.offsetParent !== null); if (!focusable.length) return; const first=focusable[0], last=focusable.at(-1); if (event.shiftKey && document.activeElement===first) { event.preventDefault(); last.focus(); } else if (!event.shiftKey && document.activeElement===last) { event.preventDefault(); first.focus(); } }
+        function renderQueryGames(logs, queryEmail) {
+            const grid = document.getElementById('games-grid');
+            const accountLabel = document.getElementById('query-account-label');
+            document.getElementById('query-result-area').classList.remove('hidden');
+            document.getElementById('log-count').textContent = logs.length;
+            if (accountLabel) {
+                accountLabel.textContent = queryEmail || '';
+                accountLabel.classList.toggle('hidden', !queryEmail);
+            }
+            document.getElementById('empty-msg').classList.toggle('hidden', logs.length !== 0);
+            grid.innerHTML = logs.map(log => {
+                const title = escapeHtml(log.game || '未知游戏');
+                const image = safeHttpUrl(log.image);
+                const date = escapeHtml(String(log.time || '').split(' ')[0] || '已记录');
+                const url = `https://store.epicgames.com/zh-CN/browse?q=${encodeURIComponent(log.game || '')}&sortBy=relevancy`;
+                return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="game-card" aria-label="在 Epic 商店查看 ${title}"><div class="game-cover">${image ? `<img src="${escapeHtml(image)}" alt="${title}" loading="lazy">` : fallbackCover()}</div><div class="game-info"><h3 class="game-name">${title}</h3><span class="game-meta"><span class="state-dot" aria-hidden="true"></span>${date}</span></div></a>`;
+            }).join('');
+            grid.querySelectorAll('.game-cover img').forEach(img => {
+                img.addEventListener('error', () => {
+                    img.replaceWith(document.createRange().createContextualFragment(fallbackCover()));
+                }, { once: true });
+            });
+        }
+        async function doQuery() {
+            const emailInput = document.getElementById('q_email');
+            const passwordInput = document.getElementById('q_password');
+            const button = document.getElementById('btn-query');
+            const email = normalizeEmailInput(emailInput.value);
+            const password = passwordInput.value;
+            emailInput.value = email;
+            setQueryFeedback('');
+            if (!email) {
+                const msg = '请输入托管时使用的 Epic 邮箱';
+                setQueryFeedback(msg, 'warning');
+                showToast(msg, 'warning');
+                emailInput.focus();
+                return;
+            }
+            if (!isValidEmailInput(email)) {
+                const msg = '请输入有效的 Epic 邮箱地址';
+                setQueryFeedback(msg, 'warning');
+                showToast(msg, 'warning');
+                emailInput.focus();
+                return;
+            }
+            const canReuseSession = Boolean(accountAccessToken && accountAccessTokenEmail === email && !password);
+            if (!password && !canReuseSession) {
+                const msg = (accountAccessToken && accountAccessTokenEmail && accountAccessTokenEmail !== email)
+                    ? '已切换查询邮箱，请输入该账号对应的密码确认身份'
+                    : '请输入邮箱和密码后再查询';
+                setQueryFeedback(msg, 'warning');
+                showToast(msg, 'warning');
+                passwordInput.focus();
+                return;
+            }
+            button.disabled = true;
+            button.setAttribute('aria-busy', 'true');
+            button.textContent = '正在打开资产库…';
+            document.getElementById('skeleton-grid').classList.remove('hidden');
+            document.getElementById('query-result-area').classList.add('hidden');
+            try {
+                if (!canReuseSession) {
+                    const session = await axios.post('/api/session', { email, password });
+                    accountAccessToken = session.data.access_token;
+                    accountAccessTokenEmail = normalizeEmailInput(session.data.email || email);
+                    passwordInput.value = '';
+                }
+                const res = await axios.post('/api/query', {}, { headers: { Authorization: `Bearer ${accountAccessToken}` } });
+                document.getElementById('skeleton-grid').classList.add('hidden');
+                if (res.data.status === 'success') {
+                    const logs = Array.isArray(res.data.data) ? res.data.data : [];
+                    const resolvedEmail = normalizeEmailInput(res.data.email || accountAccessTokenEmail || email);
+                    accountAccessTokenEmail = resolvedEmail;
+                    renderQueryGames(logs, resolvedEmail);
+                    showToast(`找到 ${logs.length} 个游戏`, 'success');
+                }
+            } catch (error) {
+                document.getElementById('skeleton-grid').classList.add('hidden');
+                const status = error.response?.status;
+                const serverMsg = error.response?.data?.msg;
+                if (status === 401) {
+                    clearAccountSession();
+                    const msg = password
+                        ? '邮箱或密码与托管记录不匹配；若尚未完成托管或已修改 Epic 密码，请先在控制台重新提交。'
+                        : '资产查询会话已失效，请重新输入密码后再试。';
+                    setQueryFeedback(msg, 'error');
+                    showToast(msg, 'error', 6000);
+                } else if (status === 422) {
+                    const msg = '邮箱或密码格式不正确，请检查后重试。';
+                    setQueryFeedback(msg, 'warning');
+                    showToast(msg, 'warning');
+                } else if (status === 429) {
+                    const msg = serverMsg || '资产查询过于频繁，请稍后重试。';
+                    setQueryFeedback(msg, 'warning');
+                    showToast(msg, 'warning', 6000);
+                } else if (status === 403) {
+                    setQueryFeedback(serverMsg || '当前 IP 已被限制访问，请联系管理员处理。', 'error');
+                } else if (status === 503) {
+                    const msg = serverMsg || '系统维护中，请稍后重试。';
+                    setQueryFeedback(msg, 'warning');
+                    showToast(msg, 'warning');
+                } else if (error.response) {
+                    const msg = serverMsg || '资产查询服务暂时不可用，请稍后重试。';
+                    setQueryFeedback(msg, 'error');
+                    showToast(msg, 'error');
+                } else {
+                    const msg = '无法连接资产服务，请检查网络后重试。';
+                    setQueryFeedback(msg, 'error');
+                    showToast(msg, 'error');
+                }
+            } finally {
+                button.disabled = false;
+                button.setAttribute('aria-busy', 'false');
+                button.textContent = '打开资产库';
+            }
+        }
         {% endraw %}
     </script>
 </body>

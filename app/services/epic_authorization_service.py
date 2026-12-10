@@ -210,6 +210,41 @@ class EpicAuthorization:
 
         logger.warning("⚠️ 等待 hCaptcha challenge/payload 超时，继续交给 AgentV 兜底处理")
 
+    async def _dismiss_account_picker(self, timeout_ms: int = 15000) -> bool:
+        """若登录页停在 "Welcome back" 记住账号选择页，切回常规邮箱表单。
+
+        选择页上只有已记住账号卡片、#use-different-account 和
+        #manage-accounts，没有 #email。点 "Use another account" 后 Epic
+        会渲染标准的邮箱表单，后续流程保持不变。返回是否处理过选择页。
+        """
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            with suppress(Exception):
+                if await self.page.locator("#email").first.is_visible(timeout=500):
+                    return False
+            picker = self.page.locator("#use-different-account").first
+            with suppress(Exception):
+                if await picker.is_visible(timeout=500):
+                    logger.info("检测到 Epic 记住账号选择页，切换到邮箱登录表单")
+                    await picker.click(timeout=5000)
+                    with suppress(Exception):
+                        await self.page.locator("#email").first.wait_for(
+                            state="visible", timeout=10000
+                        )
+                    return True
+            await self.page.wait_for_timeout(500)
+        return False
+
+    async def _email_not_found(self) -> bool:
+        with suppress(Exception):
+            if await self.page.locator("#email-not-found-trouble-signing-in").first.is_visible(timeout=300):
+                return True
+        with suppress(Exception):
+            err = self.page.locator("#email-error").first
+            if await err.is_visible(timeout=300):
+                return "no account found" in ((await err.text_content(timeout=500)) or "").lower()
+        return False
+
     async def _wait_for_email_step_gate(self, timeout_ms: int = 45000) -> bool:
         """等待邮箱步骤的 hCaptcha 门禁放行，直到密码步骤可交互。
 
@@ -226,6 +261,9 @@ class EpicAuthorization:
         solve_attempts = 0
 
         while time.monotonic() < deadline:
+            # Epic 判定邮箱不存在时会在邮箱步骤直接报 "No account found"，门禁永远不会放行。
+            if await self._email_not_found():
+                return False
             # 判据必须是 #sign-in 是否出现，不能用 #password 是否可见 ——
             # Epic 的 SPA 把密码框预渲染进 DOM，门禁未放行时它同样可见，
             # 拿它当判据会立刻假阳性通过，然后死在 click("#sign-in") 上。
@@ -252,6 +290,9 @@ class EpicAuthorization:
                 result = await HCaptchaChallengerSolver(agent).solve()
                 if result.ok:
                     logger.success("✅ 邮箱步骤验证码已通过")
+                    # 解题常耗掉大半时限；通过后若总时限恰好用尽，会把已放行的
+                    # 门禁误判为未放行（线上 13:18:04 通过、13:18:05 即判失败）。
+                    deadline = max(deadline, time.monotonic() + 20)
                 else:
                     logger.warning(
                         f"邮箱步骤验证码未通过[{solve_attempts}/2]: "
@@ -480,6 +521,27 @@ class EpicAuthorization:
                     await reminder_btn.click(timeout=1000)
                     btn_ids.remove(action)
 
+    async def _www_session_valid(self) -> bool:
+        """访问 www 账户页，未被重定向到 /id/login 才算账户会话有效。
+
+        导航失败等无法判断的情况按有效处理，保持原有行为，避免误触发登录。
+        """
+        try:
+            await self.page.goto(
+                "https://www.epicgames.com/account/personal?lang=en-US",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            with suppress(Exception):
+                await self.page.wait_for_url("**/account/personal**", timeout=8000)
+        except Exception as exc:
+            logger.warning(f"www 账户会话校验导航失败，按有效处理: {exc}")
+            return True
+        current_url = self.page.url or ""
+        if "/id/login" in current_url or "/id/" in current_url.split("?")[0]:
+            return False
+        return True
+
     async def _confirm_login_state_from_page(self, reason: str) -> bool:
         """
         Epic can finish navigation after hCaptcha without emitting the login API
@@ -539,6 +601,10 @@ class EpicAuthorization:
             if await self._confirm_login_state_from_page("explicit login navigation"):
                 return (True, ErrorType.SUCCESS)
 
+            # 0.5 Epic 记住过账号时会先展示 "Welcome back" 账号选择页，
+            #     页面上没有 #email，直接填邮箱会死等 30s 后被判 login_page_timeout。
+            await self._dismiss_account_picker()
+
             # 1. 使用电子邮件地址登录
             email_input = self.page.locator("#email")
             await email_input.clear()
@@ -551,6 +617,11 @@ class EpicAuthorization:
             # 停在 loading），此时密码步骤根本不会渲染。必须先等门禁放行，
             # 否则后续 #password / #sign-in 会死等 30s 默认超时。
             if not await self._wait_for_email_step_gate():
+                if await self._email_not_found():
+                    # 账号侧问题（邮箱已注销/变更），重试无意义；归入不可重试的凭据错误。
+                    logger.error("Epic 提示该邮箱没有账号 (No account found)")
+                    await self._save_login_debug("email_not_found")
+                    return (False, ErrorType.INVALID_CREDENTIALS)
                 logger.error("邮箱步骤的 hCaptcha 门禁未放行，密码步骤未出现")
                 await self._save_login_debug("email_step_gate_blocked")
                 return (False, ErrorType.LOGIN_PAGE_TIMEOUT)
@@ -1050,8 +1121,13 @@ class EpicAuthorization:
                 status = None
 
             if status == "true":
-                logger.success("✅ Epic Games 已登录")
-                return ErrorType.SUCCESS
+                # 商店 isloggedin 只说明 store 侧 cookie 还在；www 账户会话可能已失效。
+                # 2026-11-13 线上约 40 个账号如此：判“已登录”后点 Get 被跳到
+                # id/login?purchaseIntentId=… 要求重新输入密码，结账界面永不出现。
+                if await self._www_session_valid():
+                    logger.success("✅ Epic Games 已登录")
+                    return ErrorType.SUCCESS
+                logger.warning("商店显示已登录但 www 账户会话已失效，执行完整登录")
 
             # 执行登录
             login_result = await self._login()

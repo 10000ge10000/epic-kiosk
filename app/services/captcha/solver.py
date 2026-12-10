@@ -16,6 +16,77 @@ from loguru import logger
 from playwright.async_api import Page
 
 
+async def select_visible_challenge_frame(page: Any) -> Any | None:
+    """在多个 hCaptcha challenge frame 中选出当前真正显示在页面上的那个。
+
+    Epic 登录会先后挂上 email_exists_prod 与 login_prod 两个 challenge iframe。
+    旧 iframe 被父页面隐藏后，其内部 DOM 依然"可见"，库的
+    get_challenge_frame_locator 按内部可见性挑选，总会选中旧 frame：
+    截图喂给模型的是旧图、提交按钮点在隐藏 frame 上，可见挑战永远不被提交，
+    最终 35s 等不到响应而判 captcha_manual_required。
+    这里改按 iframe 元素在主页面上的可见性与面积来选，同面积取后挂载的。
+    """
+    best = None
+    best_area = 0.0
+    for frame in list(getattr(page, "frames", []) or []):
+        url = getattr(frame, "url", "") or ""
+        if "hcaptcha.com" not in url or "frame=challenge" not in url:
+            continue
+        try:
+            element = await frame.frame_element()
+            if not await element.is_visible():
+                continue
+            box = await element.bounding_box()
+        except Exception:
+            continue
+        if not box:
+            continue
+        area = float(box.get("width", 0)) * float(box.get("height", 0))
+        if area > 10000 and area >= best_area:
+            best, best_area = frame, area
+    return best
+
+
+def _captcha_stage(page: Any) -> str:
+    url = str(getattr(page, "url", "") or "").lower()
+    if "/checkout" in url or "/purchase" in url:
+        return "checkout"
+    if "store.epicgames.com" in url:
+        return "store"
+    if "epicgames.com/id/" in url or "/account/" in url:
+        return "login"
+    return "other"
+
+
+def _log_captcha_round(agent: Any, result: str) -> None:
+    """每轮一行结构化日志，供按题型/阶段统计通过率（模型评估的数据基础）。"""
+    import os
+
+    was_escalated = False
+    try:
+        import settings as app_settings
+
+        # 先取本轮作答时的状态，再按结果更新：答错/超时则升级，通过则复位。
+        was_escalated = app_settings.captcha_escalated()
+        if result in ("fail", "timeout", "exec_timeout", "exec_error"):
+            app_settings.escalate_captcha_model()
+        elif result == "pass":
+            app_settings.reset_captcha_escalation()
+    except Exception:
+        pass
+
+    challenge_type = getattr(agent, "_last_challenge_type", None)
+    type_name = getattr(challenge_type, "value", None) or str(challenge_type or "unknown")
+    if was_escalated:
+        model = os.getenv("CAPTCHA_SECONDARY_MODEL") or "secondary"
+    else:
+        model = os.getenv("CAPTCHA_PRIMARY_MODEL") or os.getenv("CAPTCHA_MODEL") or "unknown"
+    logger.info(
+        f"captcha_round result={result} type={type_name} "
+        f"stage={_captcha_stage(getattr(agent, 'page', None))} model={model}"
+    )
+
+
 def _apply_agentv_patch() -> None:
     try:
         from contextlib import suppress
@@ -48,6 +119,14 @@ def _apply_agentv_patch() -> None:
                     # 必须严格限制为 challenge frame，严禁将 checkbox frame 误判为 challenge
                     if "hcaptcha.com" not in url or "frame=challenge" not in url:
                         continue
+                    # 被父页面隐藏的旧 challenge iframe 内部仍"可见"，必须先确认
+                    # iframe 元素本身在页面上可见，否则会永远判定挑战仍在进行。
+                    try:
+                        element = await fr.frame_element()
+                        if not await element.is_visible():
+                            continue
+                    except Exception:
+                        continue
                     with suppress(Exception):
                         modal = fr.locator(
                             "div.challenge-view, div.interface-challenge, div.challenge-container, "
@@ -76,6 +155,11 @@ def _apply_agentv_patch() -> None:
             return False
 
         async def patched_review(self) -> RequestType | ChallengeTypeEnum:
+            result = await _review_impl(self)
+            self._last_challenge_type = result
+            return result
+
+        async def _review_impl(self) -> RequestType | ChallengeTypeEnum:
             """缩短等待 payload 超时，快速回退到纯视觉识别，防止干等 90s。"""
             try:
                 self._captcha_payload = await asyncio.wait_for(
@@ -141,6 +225,13 @@ def _apply_agentv_patch() -> None:
 
             return await self.robotic_arm.check_challenge_type()
 
+        def _consume_pass_response(agent_self: Any) -> Any | None:
+            while not agent_self._captcha_response_queue.empty():
+                cr = agent_self._captcha_response_queue.get_nowait()
+                if cr and getattr(cr, "is_pass", False):
+                    return cr
+            return None
+
         async def patched_wait_for_challenge(self, reset_rounds: bool = True) -> ChallengeSignal:
             """增强版挑战等待流程：双轨检测队列响应与弹窗关闭状态，彻底杜绝死锁。"""
             if reset_rounds or not hasattr(self, "_total_challenge_rounds"):
@@ -163,17 +254,28 @@ def _apply_agentv_patch() -> None:
                     exec_timeout = min(float(self.config.EXECUTION_TIMEOUT), 120.0)
                     await asyncio.wait_for(self._solve_captcha(), timeout=exec_timeout)
             except asyncio.TimeoutError:
-                logger.error(f"Challenge execution timed out ({self.config.EXECUTION_TIMEOUT}s)")
-                # 执行超时后，检查弹窗是否其实已经关闭
-                if not await _is_challenge_active(self.page):
-                    logger.success("✅ 检测到 challenge frame 已关闭，挑战成功通过")
+                passed_cr = _consume_pass_response(self)
+                if passed_cr is not None:
+                    logger.success("✅ 执行超时但响应队列已确认 pass=True，判定挑战通过")
+                    _log_captcha_round(self, "pass")
+                    self._cache_validated_captcha_response(passed_cr)
                     return ChallengeSignal.SUCCESS
+                logger.error(f"Challenge execution timed out ({self.config.EXECUTION_TIMEOUT}s)")
+                _log_captcha_round(self, "exec_timeout")
+                if not await _is_challenge_active(self.page):
+                    logger.warning("⚠️ 超时后弹窗已关闭但未收到 pass 响应，拒绝误判为成功")
                 return ChallengeSignal.EXECUTION_TIMEOUT
             except Exception as err:
-                logger.error(f"Challenge execution failed: {err}")
-                if not await _is_challenge_active(self.page):
-                    logger.success("✅ 检测到 challenge frame 已关闭，挑战成功通过")
+                passed_cr = _consume_pass_response(self)
+                if passed_cr is not None:
+                    logger.success("✅ 执行异常但响应队列已确认 pass=True，判定挑战通过")
+                    _log_captcha_round(self, "pass")
+                    self._cache_validated_captcha_response(passed_cr)
                     return ChallengeSignal.SUCCESS
+                logger.error(f"Challenge execution failed: {err}")
+                _log_captcha_round(self, "exec_error")
+                if not await _is_challenge_active(self.page):
+                    logger.warning("⚠️ 异常后弹窗已关闭但未收到 pass 响应，拒绝误判为成功")
                 return ChallengeSignal.FAILURE
 
             # 2. 检查结果：双轨并行轮询（响应队列 vs 弹窗关闭状态）
@@ -187,6 +289,7 @@ def _apply_agentv_patch() -> None:
                     cr = self._captcha_response_queue.get_nowait()
                     if cr and cr.is_pass:
                         logger.success("✅ hCaptcha 挑战成功 (队列响应确认 pass=True)")
+                        _log_captcha_round(self, "pass")
                         self._cache_validated_captcha_response(cr)
                         return ChallengeSignal.SUCCESS
                     else:
@@ -194,18 +297,31 @@ def _apply_agentv_patch() -> None:
                         await asyncio.sleep(0.5)
                         if not await _is_challenge_active(self.page):
                             logger.success("✅ 响应未标 pass 但挑战弹窗已闭合，判定挑战通过")
+                            _log_captcha_round(self, "pass")
                             return ChallengeSignal.SUCCESS
                         if self.config.RETRY_ON_FAILURE and self._total_challenge_rounds < 4:
                             logger.warning("hCaptcha 挑战未通过，尝试下一轮策略...")
+                            _log_captcha_round(self, "fail")
                             await self.page.wait_for_timeout(1000)
                             return await self.wait_for_challenge(reset_rounds=False)
+                        _log_captcha_round(self, "fail")
                         return ChallengeSignal.FAILURE
 
                 # 弹窗已闭合检查
                 if not await _is_challenge_active(self.page):
-                    await asyncio.sleep(0.5)
+                    # 等待最多 2.0s 优先消费正在路上的 /checkcaptcha/ 响应，
+                    # 避免旧响应残留在队列中污染下一轮，或误将切题瞬间的隐藏判为通过。
+                    for _ in range(4):
+                        await asyncio.sleep(0.5)
+                        if not self._captcha_response_queue.empty():
+                            break
+                        if await _is_challenge_active(self.page):
+                            break
+                    if not self._captcha_response_queue.empty():
+                        continue
                     if not await _is_challenge_active(self.page):
                         logger.success("✅ 检测到验证码挑战弹窗已关闭，判定挑战成功放行！")
+                        _log_captcha_round(self, "pass")
                         return ChallengeSignal.SUCCESS
 
                 await asyncio.sleep(0.5)
@@ -213,9 +329,11 @@ def _apply_agentv_patch() -> None:
             # 超时兜底：如果此时弹窗已闭合，判定为成功
             if not await _is_challenge_active(self.page):
                 logger.success("✅ 等待响应超时但挑战弹窗已关闭，判定挑战成功放行")
+                _log_captcha_round(self, "pass")
                 return ChallengeSignal.SUCCESS
 
             logger.error(f"等待验证码响应超时 ({response_timeout}s)")
+            _log_captcha_round(self, "timeout")
             return ChallengeSignal.EXECUTION_TIMEOUT
 
         # 深度增强：修复 RoboticArm 提交按钮点击缺陷与抛出 ValueError 导致 refresh_challenge 的致命 Bug
@@ -630,6 +748,16 @@ def _apply_agentv_patch() -> None:
         SpatialPointReasoner.__call__ = patched_spatial_point_call
         SpatialPathReasoner.__call__ = patched_spatial_path_call
 
+        orig_get_frame = RoboticArm.get_challenge_frame_locator
+
+        async def patched_get_challenge_frame_locator(self):
+            with suppress(Exception):
+                frame = await select_visible_challenge_frame(self.page)
+                if frame is not None:
+                    return frame
+            return await orig_get_frame(self)
+
+        RoboticArm.get_challenge_frame_locator = patched_get_challenge_frame_locator
         RoboticArm.click_by_mouse = patched_click_by_mouse
         RoboticArm.challenge_image_label_select = patched_challenge_image_label_select
         RoboticArm.challenge_image_label_binary = patched_challenge_image_label_binary

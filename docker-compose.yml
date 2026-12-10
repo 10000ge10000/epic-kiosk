@@ -169,10 +169,15 @@ services:
       - HCAPTCHA_FRAME_TIMEOUT=20
       - HCAPTCHA_SOLVE_MAX_ATTEMPTS=15
       - HCAPTCHA_LOG_DIR=/app/data/logs/hcaptcha
-      # 默认初始代理（连接 zen-warp-1 容器）
-      - HTTP_PROXY=http://zen-warp-1:19000
-      - HTTPS_PROXY=http://zen-warp-1:19000
-      # 双层双池代理配置 (WARP 主池优先 -> 机场备用池自动降级)
+      # 默认初始代理（仅作为 ensure_warp_ready 之前的兜底占位）
+      - HTTP_PROXY=http://epic-airport-proxy:19200
+      - HTTPS_PROXY=http://epic-airport-proxy:19200
+      # 全部使用 Epic 专用机场池；WARP 不再参与任务调度。
+      # 账号按邮箱哈希稳定落到某个槽位；失败重试自动顺延到下一个槽位。
+      - 'PROXY_POOLS_JSON=[{"name":"airport","host":"epic-airport-proxy","start_port":19200,"count":31,"enabled":true}]'
+      - PROXY_POOL_SCAN_LIMIT=24
+      - CLOUDFLARE_WAIT_SECONDS=${CLOUDFLARE_WAIT_SECONDS:-35}
+      # 旧版双池兼容参数（未配置 PROXY_POOLS_JSON 时生效）
       - WARP_PRIMARY_HOST=zen-warp-1
       - WARP_PRIMARY_START_PORT=19000
       - WARP_PRIMARY_COUNT=16
@@ -180,7 +185,6 @@ services:
       - WARP_FALLBACK_START_PORT=19025
       - WARP_FALLBACK_COUNT=27
       - ENABLE_PROXY_FALLBACK_POOL=true
-      # 代理池兼容配置（16 个 WARP 端口）
       - WARP_PROXY_HOST=zen-warp-1
       - WARP_PROXY_START_PORT=19000
       - WARP_PROXY_COUNT=16
@@ -203,7 +207,7 @@ services:
       - CAPTCHA_SECONDARY_MODEL=${CAPTCHA_SECONDARY_MODEL:-moonshotai/Kimi-K2.7-Code}
       - CAPTCHA_TERTIARY_BASE_URL=${CAPTCHA_TERTIARY_BASE_URL:-https://api.siliconflow.cn/v1}
       - CAPTCHA_TERTIARY_MODEL=${CAPTCHA_TERTIARY_MODEL:-Pro/moonshotai/Kimi-K2.6}
-      - CAPTCHA_RESPONSE_MAX_TOKENS=1200
+      - CAPTCHA_RESPONSE_MAX_TOKENS=${CAPTCHA_RESPONSE_MAX_TOKENS:-4096}
       - CAPTCHA_TOTAL_API_BUDGET=150
       # 可选：外部验证码服务商 fallback（默认关闭；Key 只放 .env）
       - CAPTCHA_PROVIDER=${CAPTCHA_PROVIDER:-none}

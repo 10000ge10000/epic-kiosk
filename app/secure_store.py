@@ -614,7 +614,10 @@ NON_RETRIABLE_CYCLE_ERRORS = {
     "two_factor_required",
     "account_locked",
     "eula_failed",
-    "captcha_manual_required",
+    # 同一确定性失败签名连续出现（页面流程变化等），重试只会重复失败，需人工排查后重排。
+    "deterministic_failure",
+    # captcha_manual_required 不在此列：线上它绝大多数是普通点选题解题超时
+    # （challenge_execution_timeout），换一轮即可能通过；由尝试上限和逐级冷却兜底。
 }
 # 基础设施与调度原因造成的失败，与账号无关，不计入尝试次数。
 UNCOUNTED_CYCLE_ERRORS = {"proxy_unavailable", "cycle_obsolete", "task_context_unavailable"}
@@ -802,6 +805,9 @@ def reconcile_stale_running_tasks(db_path: str, error_type: str = "worker_interr
     自愈异常中断或服务重启时残留在 running 状态的历史任务，将其置为 failed 状态。
     自愈异常中断或服务重启时残留在 running 状态以及超时滞留的历史任务，将其置为 failed 状态。
     避免 system_stats 幽灵报错以及调度器无法重新接管该账号的问题。
+
+    排队任务按 updated_at 判断是否滞留：重试沿用同一 run_id，created_at 不变，
+    按 created_at 会把仍在 Redis 队列里正常排队的重试也判成中断（2026-11-13 线上 46 条）。
     """
     now = utc_now()
     with connect(db_path) as conn:
@@ -814,11 +820,17 @@ def reconcile_stale_running_tasks(db_path: str, error_type: str = "worker_interr
                 finished_at=?,
                 updated_at=?
             WHERE state='running'
-               OR (state IN ('queued', 'deferred') AND (julianday('now') - julianday(created_at)) * 24 > 2)
+               OR (state IN ('queued', 'deferred') AND (julianday('now') - julianday(COALESCE(updated_at, created_at))) * 24 > 2)
             """,
             (error_type, now, now),
         )
         return cursor.rowcount
+
+
+def task_run_is_terminal(db_path: str, run_id: str) -> bool:
+    with connect(db_path) as conn:
+        row = conn.execute("SELECT state FROM task_runs WHERE run_id=?", (run_id,)).fetchone()
+    return bool(row) and row["state"] in ("failed", "succeeded")
 
 
 def task_cycle_is_active(db_path: str, retry_data: dict[str, object]) -> bool:
@@ -869,14 +881,26 @@ def mark_cycle_complete_if_ready(db_path: str, run_id: str) -> bool:
         ).fetchone()
         if not active or active["cycle_id"] != cycle_id:
             return False
-        results = {
-            row["game_title"].strip().casefold(): row["status"]
-            for row in conn.execute(
-                "SELECT game_title, status FROM task_game_results WHERE run_id=?", (run_id,)
-            )
-        }
+        # 同一账号在同一周期可能被拆成多次部分补跑：前一次成功领取了 A，
+        # 后一次只剩 B。若只看当前 run_id，第二次会因为看不到历史 A 而永远
+        # 判成 cycle_incomplete ── 线上表现为“游戏已领取成功但账号未完成”。
+        # 这里按账号+周期聚合所有历史结果，任一历史 run 达到 claimed/owned 即视为满足。
+        historic_statuses: dict[str, set[str]] = {}
+        for result in conn.execute(
+            """
+            SELECT g.game_title, g.status
+            FROM task_runs t
+            JOIN task_game_results g ON g.run_id=t.run_id
+            WHERE t.email=?
+              AND (t.run_id=? OR json_extract(t.retry_data,'$.cycle_id')=?)
+            """,
+            (task["email"], run_id, cycle_id),
+        ):
+            title_key = result["game_title"].strip().casefold()
+            historic_statuses.setdefault(title_key, set()).add(result["status"])
         if any(
-            results.get(game["title"].casefold()) not in SUCCESSFUL_GAME_STATES
+            not (historic_statuses.get(game["title"].casefold()) or set())
+            & SUCCESSFUL_GAME_STATES
             for game in expected
         ):
             return False

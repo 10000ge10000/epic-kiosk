@@ -150,6 +150,10 @@ WARP_CONTAINER_FALLBACK_RESTARTS=1
 
 WARP 控制接口请求会显式绕过 `HTTP_PROXY` / `HTTPS_PROXY`，避免 Worker 调用 `epic-warp:18080` 时被自己的 WARP 代理劫持。当控制接口短暂返回 `503` 时，Worker 会先退避，并同时检查 `/health` 与代理端口连通性；只有单出口恢复失败时，才最多执行一次整容器兜底重启。
 
+### 多代理池（WARP + 机场）
+
+除 WARP 外，项目支持通过 `PROXY_POOLS_JSON` 把多个代理容器拼成扁平槽位池，账号按邮箱稳定分配到不同出口 IP，失败重试自动顺延。专用机场容器的启动、订阅刷新和验证方式见 [代理池配置](docs/PROXY_POOL.md)。
+
 ### 任务恢复
 
 - 供应商失败：默认延迟 15/60 分钟重试；连续 3 次失败后熔断 10 分钟。

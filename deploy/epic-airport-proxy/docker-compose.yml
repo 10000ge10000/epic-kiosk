@@ -1,0 +1,28 @@
+# Epic Kiosk 专用机场代理池
+#
+# 由 scripts/epic_proxy_pool.py 生成 config.yaml，一个 listener 对应一个
+# 已验证的独立出口 IP。该容器只加入 zen-proxy 内部网络，不映射任何宿主端口。
+#
+# 启动：
+#   docker compose -f deploy/epic-airport-proxy/docker-compose.yml up -d
+name: epic-airport-proxy
+
+services:
+  epic-airport-proxy:
+    image: metacubex/mihomo:latest
+    container_name: epic-airport-proxy
+    restart: unless-stopped
+    volumes:
+      - ${EPIC_PROXY_CONFIG:-/opt/epic-kiosk-private/proxy/config.yaml}:/root/.config/mihomo/config.yaml:ro
+    networks:
+      - zen-proxy
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "2"
+
+networks:
+  zen-proxy:
+    external: true

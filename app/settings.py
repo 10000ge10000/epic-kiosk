@@ -63,6 +63,36 @@ def _read_secret(env_name: str, file_env_name: str) -> str:
     return os.getenv(env_name, "").strip()
 
 
+# 解题模型升级：同一道题答错/超时一次后，后续轮次改由备用（更强）模型优先作答；
+# 新挑战开始或通过后复位。provider_router 只在调用出错时才会切换供应商，
+# 答错不会触发，所以需要由解题流程显式升级。状态按进程保存（每个任务一个进程）。
+_CAPTCHA_ESCALATED = False
+
+
+def escalate_captcha_model() -> None:
+    global _CAPTCHA_ESCALATED
+    if not _CAPTCHA_ESCALATED:
+        logger.info("captcha_escalation on: 后续轮次改用备用模型优先")
+    _CAPTCHA_ESCALATED = True
+
+
+def reset_captcha_escalation() -> None:
+    global _CAPTCHA_ESCALATED
+    _CAPTCHA_ESCALATED = False
+
+
+def captcha_escalated() -> bool:
+    return _CAPTCHA_ESCALATED
+
+
+def order_captcha_providers(providers: list[tuple]) -> list[tuple]:
+    """升级状态下把 secondary 提到最前，其余顺序不变。"""
+    if not _CAPTCHA_ESCALATED:
+        return providers
+    secondary = [p for p in providers if p[0] == "secondary"]
+    return secondary + [p for p in providers if p[0] != "secondary"]
+
+
 def _read_provider_secret(
     base_url_env: str,
     generic_env: str,
@@ -79,6 +109,8 @@ def _read_provider_secret(
             ("CAPTCHA_SILICONFLOW_API_KEY", "CAPTCHA_SILICONFLOW_API_KEY_FILE"),
             ("CAPTCHA_NVIDIA_API_KEY", "CAPTCHA_NVIDIA_API_KEY_FILE"),
         )
+    elif "googleapis.com" in base_url:
+        legacy_sources = (("CAPTCHA_GEMINI_API_KEY", "CAPTCHA_GEMINI_API_KEY_FILE"),)
     elif "nvidia" in base_url:
         legacy_sources = (
             ("CAPTCHA_NVIDIA_API_KEY", "CAPTCHA_NVIDIA_API_KEY_FILE"),
@@ -357,8 +389,9 @@ class EpicSettings(AgentConfig):
     cache_dir: Path = Path("/tmp/hcaptcha/.cache")
     challenge_dir: Path = Path("/tmp/hcaptcha/.challenge")
     captcha_response_dir: Path = Path("/tmp/hcaptcha/.captcha")
-    # 复用规则库持久化（存放在挂载卷 /app/data 下，避免重复下载）
-    custom_skills_path: Path | None = Path("/app/data/hcaptcha_skills")
+    # 不设置 custom_skills_path：hcaptcha_challenger 要求它指向 rules.yaml 文件，
+    # 指向目录会让 AgentV 初始化直接抛 IsADirectoryError，所有验证码登录都会失败。
+    # 保持库默认值 None，使用内置规则（与 2026-09-20 线上镜像行为一致）。
 
     ENABLE_APSCHEDULER: bool = Field(default=True)
     TASK_TIMEOUT_SECONDS: int = Field(default=900)
@@ -416,6 +449,12 @@ def normalize_json_for_schema(data: Any) -> Any:
             canonical_k = k_str
         normalized[canonical_k] = v_norm
 
+    if "points" in normalized and normalized["points"] is None:
+        normalized["points"] = []
+    if "paths" in normalized and normalized["paths"] is None:
+        normalized["paths"] = []
+    if "challenge_prompt" in normalized and normalized["challenge_prompt"] is None:
+        normalized["challenge_prompt"] = ""
     if "points" in normalized and "challenge_prompt" not in normalized:
         normalized["challenge_prompt"] = ""
     if "paths" in normalized and "challenge_prompt" not in normalized:
@@ -474,13 +513,14 @@ def extract_json_from_response(response_text: str, response_schema=None):
     # 容错归一化解析（处理 X/Y 大小写、驼峰、浮点坐标等）
     try:
         normalized = normalize_json_for_schema(parsed_data)
-        return response_schema(**normalized)
         schema_fields = getattr(response_schema, "model_fields", None) or getattr(response_schema, "__fields__", {})
         if isinstance(schema_fields, dict):
-            if "points" in schema_fields and "points" not in normalized:
+            if "points" in schema_fields and not isinstance(normalized.get("points"), list):
                 normalized["points"] = []
-            if "paths" in schema_fields and "paths" not in normalized:
+            if "paths" in schema_fields and not isinstance(normalized.get("paths"), list):
                 normalized["paths"] = []
+            if "challenge_prompt" in schema_fields and normalized.get("challenge_prompt") is None:
+                normalized["challenge_prompt"] = ""
             filtered = {k: v for k, v in normalized.items() if k in schema_fields}
         else:
             filtered = normalized
@@ -727,14 +767,15 @@ JSON Schema:
                 total_budget = 120.0
 
             if is_structured_captcha:
-                providers = _filter_session_captcha_providers(providers)
+                providers = order_captcha_providers(_filter_session_captcha_providers(providers))
             specs = [ProviderSpec(*provider) for provider in providers]
             started = asyncio.get_running_loop().time()
             try:
                 result = await provider_router.request(payload, specs, total_budget)
                 logger.info(
                     f"captcha_provider_result=success elapsed="
-                    f"{asyncio.get_running_loop().time() - started:.2f}s"
+                    f"{asyncio.get_running_loop().time() - started:.2f}s "
+                    f"first_model={specs[0].model if specs else model}"
                 )
                 _CAPTCHA_LAST_CALL_PROVIDER_TIMEOUT = False
                 return result
@@ -753,8 +794,10 @@ JSON Schema:
         def new_init(self, *args, **kwargs):
             kwargs['api_key'] = api_key
             kwargs['http_options'] = types.HttpOptions(base_url="https://generativelanguage.googleapis.com")
-            current_model = kwargs.get('model', settings.GEMINI_MODEL)
-            logger.info(f"🚀 OpenAI 兼容补丁已应用 | 模型: {current_model}")
+            # 这里只是 genai Client 初始化，并不决定解题模型：结构化验证码请求走
+            # provider_router（CAPTCHA_PRIMARY/SECONDARY/TERTIARY_MODEL）。
+            # 原先在此打印 GEMINI_MODEL 默认值（gemini-2.0-flash），误导排障。
+            logger.debug("OpenAI 兼容补丁已应用（genai Client 初始化）")
             orig_init(self, *args, **kwargs)
 
         genai.Client.__init__ = new_init
@@ -886,7 +929,7 @@ JSON Schema:
                 if hasattr(config, 'response_schema'):
                     response_schema = config.response_schema
                     logger.debug(f"📋 检测到 response_schema: {response_schema.__name__ if hasattr(response_schema, '__name__') else response_schema}")
-                    max_tokens = min(max_tokens if isinstance(max_tokens, int) else 4096, int(os.getenv("CAPTCHA_RESPONSE_MAX_TOKENS", "1200")))
+                    max_tokens = min(max_tokens if isinstance(max_tokens, int) else 4096, int(os.getenv("CAPTCHA_RESPONSE_MAX_TOKENS", "4096")))
                     temperature = min(temperature if isinstance(temperature, (int, float)) else 0.7, 0.2)
 
                 # 提取 system_instruction
@@ -909,7 +952,13 @@ JSON Schema:
                 )
 
                 # 提取响应文本
-                message = result.get('choices', [{}])[0].get('message', {})
+                choice0 = result.get('choices', [{}])[0]
+                finish_reason = choice0.get('finish_reason')
+                if finish_reason == 'length':
+                    logger.warning(
+                        f"⚠️ 模型响应达到 max_tokens 上限被截断: model={selected_model} usage={result.get('usage')}"
+                    )
+                message = choice0.get('message', {})
                 response_text = message.get('content') or message.get('reasoning') or ''
                 if not response_text and message.get('reasoning_details'):
                     response_text = "\n".join(

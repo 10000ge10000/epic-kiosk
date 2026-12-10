@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Epic 人工登录 · 远程浏览器</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #10131a; color: #e8edf7; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 24px; }
+    h1 { margin: 0 0 4px; font-size: 20px; letter-spacing: .02em; }
+    .hint { color: #93a1b8; margin: 0 0 16px; }
+    .status { padding: 10px 14px; border-radius: 8px; background: #182030; border: 1px solid #2a3852; margin-bottom: 12px; }
+    .status.ready { border-color: #20c997; color: #7fffd4; }
+    .status.error { border-color: #ff6b6b; color: #ffb3b3; }
+    .screen-wrap { position: relative; border-radius: 10px; overflow: hidden; border: 1px solid #2a3852; background: #000; }
+    #screen { display: block; width: 100%; height: auto; cursor: crosshair; user-select: none; -webkit-user-drag: none; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 14px; }
+    input[type=text] { flex: 1 1 260px; min-width: 200px; padding: 9px 11px; border-radius: 8px; border: 1px solid #33435f; background: #141b28; color: #e8edf7; }
+    button { padding: 9px 14px; border-radius: 8px; border: 1px solid #33435f; background: #1b2537; color: #e8edf7; cursor: pointer; }
+    button:hover { background: #26344d; }
+    button.primary { background: #1f6feb; border-color: #1f6feb; }
+    button.danger { background: #4a1f28; border-color: #8b3040; color: #ffb3b3; }
+    .foot { margin-top: 18px; color: #72809a; font-size: 12px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Epic 人工登录 · 远程浏览器</h1>
+  <p class="hint">这是服务器上的真实浏览器画面。请完成 Epic 登录和验证码；完成后点击「完成并保存」，登录 Cookie 会写回该账号的 profile。</p>
+  <div id="status" class="status">正在连接远程浏览器...</div>
+  <div class="screen-wrap"><img id="screen" alt="远程浏览器画面"></div>
+  <div class="controls">
+    <input id="text" type="text" placeholder="向浏览器发送文字（邮箱、密码或验证码答案）" autocomplete="off">
+    <button onclick="sendType()">发送文字</button>
+    <button onclick="sendKey('Enter')">回车</button>
+    <button onclick="sendKey('Backspace')">退格</button>
+    <button onclick="sendReload()">刷新页面</button>
+    <button class="primary" onclick="sendFinish()">完成并保存</button>
+    <button class="danger" onclick="sendCancel()">取消会话</button>
+  </div>
+  <p class="foot">提示：在画面上单击进行点选，按住并拖动完成拖拽题。本页面地址包含一次性会话 ID，请勿转发。</p>
+</div>
+<script>
+  const SESSION = {{ session_id|tojson }};
+  const screen = document.getElementById('screen');
+  const statusBox = document.getElementById('status');
+  let pointerStart = null;
+  let dragging = false;
+  let suppressClick = false;
+
+  function scalePoint(event) {
+    const rect = screen.getBoundingClientRect();
+    return {
+      x: Math.round((event.clientX - rect.left) * 1280 / rect.width),
+      y: Math.round((event.clientY - rect.top) * 720 / rect.height)
+    };
+  }
+  async function postControl(payload) {
+    payload.session_id = SESSION;
+    await fetch('/api/manual_login/control', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+  }
+  screen.addEventListener('pointerdown', event => {
+    event.preventDefault();
+    pointerStart = scalePoint(event);
+    dragging = true;
+    suppressClick = false;
+    screen.setPointerCapture(event.pointerId);
+  });
+  screen.addEventListener('pointermove', event => {
+    if (!dragging || !pointerStart) return;
+    const point = scalePoint(event);
+    if (Math.abs(point.x - pointerStart.x) > 4 || Math.abs(point.y - pointerStart.y) > 4) suppressClick = true;
+  });
+  screen.addEventListener('pointerup', async event => {
+    if (!dragging || !pointerStart) return;
+    dragging = false;
+    const end = scalePoint(event);
+    if (suppressClick) {
+      await postControl({type: 'drag', x: pointerStart.x, y: pointerStart.y, x2: end.x, y2: end.y});
+    } else {
+      await postControl({type: 'click', x: end.x, y: end.y});
+    }
+    pointerStart = null;
+  });
+  function sendType() {
+    const input = document.getElementById('text');
+    if (!input.value) return;
+    postControl({type: 'type', text: input.value});
+    input.value = '';
+  }
+  function sendKey(key) { postControl({type: 'press', key}); }
+  function sendReload() { postControl({type: 'reload'}); }
+  function sendFinish() { postControl({type: 'finish'}); }
+  function sendCancel() { if (confirm('确定取消这次人工登录会话？')) postControl({type: 'cancel'}); }
+  async function refresh() {
+    try {
+      const response = await fetch('/api/manual_login/status/' + encodeURIComponent(SESSION), {cache: 'no-store'});
+      if (!response.ok) throw new Error('status');
+      const data = await response.json();
+      statusBox.textContent = data.msg || data.status || '等待中...';
+      statusBox.className = 'status ' + (data.status === 'success' || data.status === 'ready' ? 'ready' : (data.status === 'error' || data.status === 'cancelled' || data.status === 'expired' ? 'error' : ''));
+      const next = '/manual_login/' + encodeURIComponent(SESSION) + '.jpg?t=' + Date.now();
+      const preload = new Image();
+      preload.onload = () => { screen.src = next; };
+      preload.src = next;
+    } catch (error) {
+      statusBox.textContent = '无法读取远程浏览器状态，请稍后重试';
+      statusBox.className = 'status error';
+    }
+  }
+  setInterval(refresh, 900);
+  refresh();
+</script>
+</body>
+</html>
