@@ -55,6 +55,9 @@ class ErrorType(Enum):
     # 账号或密码错误 - 需要用户检查密码重新提交
     INVALID_CREDENTIALS = "invalid_credentials"
 
+    # Epic 提示该邮箱没有账号 - 多为邮箱填错，需要用户核对邮箱后重新提交
+    EMAIL_NOT_FOUND = "email_not_found"
+
     # 账号被锁定 - 需要用户联系 Epic 客服
     ACCOUNT_LOCKED = "account_locked"
 
@@ -597,7 +600,16 @@ class EpicAuthorization:
 
         try:
             point_url = "https://www.epicgames.com/account/personal?lang=en-US&productName=egs&sessionInvalidated=true"
-            await self.page.goto(point_url, wait_until="domcontentloaded", timeout=45000)
+            try:
+                await self.page.goto(point_url, wait_until="domcontentloaded", timeout=45000)
+            except Exception as nav_err:
+                # Firefox 在页面自行重定向（登录页、EULA 修正页等）时会中止原导航并抛
+                # NS_BINDING_ABORTED；这是正常跳转而非失败，等新页面加载后继续判断。
+                if "NS_BINDING_ABORTED" not in str(nav_err):
+                    raise
+                logger.warning(f"账户页导航被重定向中止，按当前页面继续: {(self.page.url or '')[:120]}")
+                with suppress(Exception):
+                    await self.page.wait_for_load_state("domcontentloaded", timeout=15000)
             if await self._confirm_login_state_from_page("explicit login navigation"):
                 return (True, ErrorType.SUCCESS)
 
@@ -621,7 +633,7 @@ class EpicAuthorization:
                     # 账号侧问题（邮箱已注销/变更），重试无意义；归入不可重试的凭据错误。
                     logger.error("Epic 提示该邮箱没有账号 (No account found)")
                     await self._save_login_debug("email_not_found")
-                    return (False, ErrorType.INVALID_CREDENTIALS)
+                    return (False, ErrorType.EMAIL_NOT_FOUND)
                 logger.error("邮箱步骤的 hCaptcha 门禁未放行，密码步骤未出现")
                 await self._save_login_debug("email_step_gate_blocked")
                 return (False, ErrorType.LOGIN_PAGE_TIMEOUT)

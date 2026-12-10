@@ -15,6 +15,8 @@ class ProviderSpec:
     api_key: str
     model: str
     read_timeout: float
+    # Gemini OpenAI 兼容接口的思考强度（minimal/low/medium/high…）；空字符串表示不传，沿用模型默认。
+    reasoning_effort: str = ""
 
 
 class ProviderRejected(RuntimeError):
@@ -81,6 +83,10 @@ class ProviderRouter:
                 base_url = base_url[:-3]
             request_payload = dict(payload)
             request_payload["model"] = provider.model
+            if provider.reasoning_effort:
+                request_payload["reasoning_effort"] = provider.reasoning_effort
+            else:
+                request_payload.pop("reasoning_effort", None)
             timeout = httpx.Timeout(
                 min(provider.read_timeout, remaining),
                 connect=min(10.0, remaining),

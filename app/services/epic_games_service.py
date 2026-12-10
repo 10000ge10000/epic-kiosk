@@ -655,8 +655,13 @@ class EpicAgent:
                         logger.info(f"📋 点击 EULA 接受按钮: '{btn_text}' | 选择器: {selector}")
                         await btn.click()
 
-                        # 等待页面跳转
-                        await self.page.wait_for_load_state("networkidle", timeout=15000)
+                        # 等待页面跳转：点击后 URL 往往要过一两秒才离开修正页，立即判断会误报失败
+                        with suppress(Exception):
+                            await self.page.wait_for_url(
+                                lambda u: "correction/eula" not in u, timeout=15000
+                            )
+                        with suppress(Exception):
+                            await self.page.wait_for_load_state("networkidle", timeout=15000)
 
                         # 验证是否成功跳转
                         new_url = self.page.url
@@ -718,6 +723,44 @@ class EpicAgent:
             promotions = selected
         self._promotions = promotions
 
+    async def _accept_eula_if_redirected(self) -> None:
+        # 新号首次进商店时，SSO 跳转会先落到商店 EULA 修正页（/id/login/correction/eula），
+        # 不同意就停在这里，商店永远显示未登录；旧逻辑只在首次打开领取页时处理 EULA。
+        url = self.page.url or ""
+        if "correction/eula" not in url and "corrective=" not in url:
+            return
+        logger.warning("SSO 跳转落到商店 EULA 修正页，自动接受后回到领取页")
+        if await self._handle_eula_correction():
+            with suppress(Exception):
+                await self.page.wait_for_url("**store.epicgames.com/**", timeout=20000)
+            if "store.epicgames.com" not in (self.page.url or ""):
+                with suppress(Exception):
+                    await _goto_or_raise(self.page, URL_CLAIM, timeout=30000)
+            with suppress(Exception):
+                await self.page.wait_for_timeout(2000)
+
+    async def _save_store_session_debug(self, reason: str) -> None:
+        """商店登录态判定失败时保存现场：截图、URL、各域 Cookie 名（不含值）。"""
+        if os.getenv("EPIC_DISABLE_DEBUG_ARTIFACTS") == "1":
+            return
+        debug_dir = RUNTIME_DIR.joinpath("login_debug")
+        with suppress(Exception):
+            debug_dir.mkdir(parents=True, exist_ok=True)
+        stamp = f"{int(time.time())}_{reason}"
+        with suppress(Exception):
+            await self.page.screenshot(path=str(debug_dir.joinpath(f"{stamp}.png")), full_page=False)
+        info: dict[str, Any] = {"url": self.page.url}
+        with suppress(Exception):
+            info["isloggedin"] = await self.page.locator("//egs-navigation").get_attribute("isloggedin", timeout=2000)
+        with suppress(Exception):
+            by_domain: dict[str, list[str]] = {}
+            for c in await self.page.context.cookies():
+                by_domain.setdefault(c.get("domain", ""), []).append(c.get("name", ""))
+            info["cookie_names"] = {k: sorted(v) for k, v in by_domain.items()}
+        with suppress(Exception):
+            debug_dir.joinpath(f"{stamp}.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        logger.warning(f"🧾 已保存商店登录态现场: {stamp} url={str(info.get('url'))[:120]}")
+
     async def _wait_store_login_state(self, polls: int = 4, interval_ms: int = 3000) -> str | None:
         """isloggedin 为 false 时再给商店 SSO 一段时间，中途刷新一次页面。"""
         status: str | None = "false"
@@ -734,11 +777,15 @@ class EpicAgent:
                 if "/id/login/switch-account" in (self.page.url or ""):
                     with suppress(Exception):
                         await EpicGames._confirm_switch_account(self.page)
+                await self._accept_eula_if_redirected()
+                logger.info(f"SSO 跳转后页面: {(self.page.url or '')[:160]}")
+                await self._save_store_session_debug("store_sso_after_jump")
                 if "store.epicgames.com" not in (self.page.url or ""):
                     logger.warning(f"SSO 跳转未回到商店，当前页面: {(self.page.url or '')[:120]}")
                     with suppress(Exception):
                         await _goto_or_raise(self.page, URL_CLAIM, timeout=30000)
             await self.page.wait_for_timeout(interval_ms)
+            await self._accept_eula_if_redirected()
             with suppress(Exception):
                 status = await self.page.locator("//egs-navigation").get_attribute(
                     "isloggedin", timeout=5000
@@ -821,6 +868,7 @@ class EpicAgent:
             status = await self._wait_store_login_state()
 
         if status == "false":
+            await self._save_store_session_debug("store_cookie_invalid")
             logger.error("❌ Cookie 无效，账号未登录")
             return False, GameCollectResult.COOKIE_INVALID
         self._ctx_cookies_is_available = True

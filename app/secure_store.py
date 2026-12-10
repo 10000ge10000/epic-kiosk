@@ -611,6 +611,7 @@ def create_cycle_assignments(
 # 账号侧问题：重试不会好转，只会继续消耗账号信誉，等人工处理后再提交。
 NON_RETRIABLE_CYCLE_ERRORS = {
     "invalid_credentials",
+    "email_not_found",
     "two_factor_required",
     "account_locked",
     "eula_failed",

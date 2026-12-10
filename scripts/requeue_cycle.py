@@ -61,7 +61,7 @@ def main() -> int:
         ensure_ascii=True,
     )
     skip_errors = () if args.include_non_retriable else (
-        "invalid_credentials", "two_factor_required", "account_locked",
+        "invalid_credentials", "email_not_found", "two_factor_required", "account_locked",
     )
     rows = conn.execute(
         f"""

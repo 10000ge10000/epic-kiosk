@@ -254,6 +254,9 @@ class EpicSettings(AgentConfig):
             "CAPTCHA_PRIMARY_MODEL", "zai-org/GLM-4.5V"
         )
     )
+    CAPTCHA_PRIMARY_REASONING_EFFORT: str = Field(
+        default_factory=lambda: os.getenv("CAPTCHA_PRIMARY_REASONING_EFFORT", "").strip()
+    )
     CAPTCHA_SECONDARY_BASE_URL: str = Field(
         default_factory=lambda: os.getenv(
             "CAPTCHA_SECONDARY_BASE_URL", "https://api.siliconflow.cn/v1"
@@ -273,6 +276,9 @@ class EpicSettings(AgentConfig):
             "CAPTCHA_SECONDARY_MODEL", "moonshotai/Kimi-K2.7-Code"
         )
     )
+    CAPTCHA_SECONDARY_REASONING_EFFORT: str = Field(
+        default_factory=lambda: os.getenv("CAPTCHA_SECONDARY_REASONING_EFFORT", "").strip()
+    )
     CAPTCHA_TERTIARY_BASE_URL: str = Field(
         default_factory=lambda: os.getenv(
             "CAPTCHA_TERTIARY_BASE_URL", "https://api.siliconflow.cn/v1"
@@ -291,6 +297,9 @@ class EpicSettings(AgentConfig):
         default_factory=lambda: os.getenv(
             "CAPTCHA_TERTIARY_MODEL", "Pro/moonshotai/Kimi-K2.6"
         )
+    )
+    CAPTCHA_TERTIARY_REASONING_EFFORT: str = Field(
+        default_factory=lambda: os.getenv("CAPTCHA_TERTIARY_REASONING_EFFORT", "").strip()
     )
 
     # === 主力模型（一般文本任务）===
@@ -745,6 +754,7 @@ JSON Schema:
                         settings.CAPTCHA_PRIMARY_API_KEY.get_secret_value(),
                         settings.CAPTCHA_PRIMARY_MODEL,
                         60.0,
+                        settings.CAPTCHA_PRIMARY_REASONING_EFFORT,
                     ),
                     (
                         "secondary",
@@ -752,6 +762,7 @@ JSON Schema:
                         settings.CAPTCHA_SECONDARY_API_KEY.get_secret_value(),
                         settings.CAPTCHA_SECONDARY_MODEL,
                         60.0,
+                        settings.CAPTCHA_SECONDARY_REASONING_EFFORT,
                     ),
                     (
                         "tertiary",
@@ -759,6 +770,7 @@ JSON Schema:
                         settings.CAPTCHA_TERTIARY_API_KEY.get_secret_value(),
                         settings.CAPTCHA_TERTIARY_MODEL,
                         60.0,
+                        settings.CAPTCHA_TERTIARY_REASONING_EFFORT,
                     ),
                 ]
                 total_budget = float(os.getenv("CAPTCHA_TOTAL_API_BUDGET", "150"))

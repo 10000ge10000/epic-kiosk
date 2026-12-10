@@ -4,6 +4,9 @@
 > 当前生产用的是 SiliconFlow（非 NVIDIA），三级降级链为
 > `CAPTCHA_PRIMARY_MODEL` → `CAPTCHA_SECONDARY_MODEL` → `CAPTCHA_TERTIARY_MODEL`，
 > 由 `app/provider_router.py` 负责熔断与降级。2026-07-27 实测三个模型均具备视觉能力。
+>
+> **思考强度（2026-12-10）**：`CAPTCHA_{PRIMARY,SECONDARY,TERTIARY}_REASONING_EFFORT` 会作为 `reasoning_effort` 随请求发出，留空则不传。
+> Gemini 的 OpenAI 兼容接口接受 `none/minimal/low/medium/high/xhigh`，传入非法值会直接返回 400。生产当前备用模型为 `gemini-4-neon`，思考强度 `medium`。
 
 
 

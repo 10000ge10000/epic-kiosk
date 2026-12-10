@@ -278,6 +278,13 @@ def _apply_agentv_patch() -> None:
                     logger.warning("⚠️ 异常后弹窗已关闭但未收到 pass 响应，拒绝误判为成功")
                 return ChallengeSignal.FAILURE
 
+            arm = getattr(self, "robotic_arm", None)
+            if getattr(arm, "_kiosk_skipped", False):
+                arm._kiosk_skipped = False
+                _log_captcha_round(self, "skip")
+                await self.page.wait_for_timeout(1500)
+                return await self.wait_for_challenge(reset_rounds=False)
+
             # 2. 检查结果：双轨并行轮询（响应队列 vs 弹窗关闭状态）
             logger.debug("开始检测验证码响应与弹窗状态...")
             response_timeout = min(float(self.config.RESPONSE_TIMEOUT), 35.0)
@@ -338,6 +345,15 @@ def _apply_agentv_patch() -> None:
 
         # 深度增强：修复 RoboticArm 提交按钮点击缺陷与抛出 ValueError 导致 refresh_challenge 的致命 Bug
         from hcaptcha_challenger.agent.challenger import RoboticArm
+
+        def _note_skip(arm: Any, btn_label: str) -> bool:
+            # 点到的是 Skip 时 hCaptcha 只是换了一道新题，没有提交任何答案，不会有 /checkcaptcha/ 响应；
+            # 若当作提交完成去等响应，只会空等到超时。标记后由 wait_for_challenge 立即重解新题。
+            if btn_label == "skip":
+                arm._kiosk_skipped = True
+                logger.warning("⚠️ 本题没有可执行的作答，已点 Skip 换题，下一轮重新求解")
+                return True
+            return False
 
         async def _robust_click_submit(frame_challenge: Any, arm: Any) -> tuple[bool, str]:
             submit_selectors = [
@@ -498,6 +514,8 @@ def _apply_agentv_patch() -> None:
                 if executed_action:
                     with suppress(Exception):
                         _, btn_label = await _robust_click_submit(frame_challenge, self)
+                        if _note_skip(self, btn_label):
+                            break
                         if not await _is_challenge_active(self.page) or "verify" in btn_label or "submit" in btn_label or ("next" not in btn_label and btn_label):
                             logger.info(f"✅ 点选挑战提交完成 (按钮={btn_label!r})，结束多轮 crumb 循环")
                             break
@@ -505,6 +523,8 @@ def _apply_agentv_patch() -> None:
                     logger.warning("⚠️ 模型未返回有效 points 或 paths，尝试直接提交")
                     with suppress(Exception):
                         _, btn_label = await _robust_click_submit(frame_challenge, self)
+                        if _note_skip(self, btn_label):
+                            break
                         if not await _is_challenge_active(self.page) or "verify" in btn_label or "submit" in btn_label or ("next" not in btn_label and btn_label):
                             logger.info(f"✅ 点选挑战提交完成 (按钮={btn_label!r})，结束多轮 crumb 循环")
                             break
@@ -541,6 +561,8 @@ def _apply_agentv_patch() -> None:
 
                 with suppress(Exception):
                     _, btn_label = await _robust_click_submit(frame_challenge, self)
+                    if _note_skip(self, btn_label):
+                        break
                     if not await _is_challenge_active(self.page) or "verify" in btn_label or "submit" in btn_label or ("next" not in btn_label and btn_label):
                         logger.info(f"✅ 9宫格选图提交完成 (按钮={btn_label!r})，结束多轮 crumb 循环")
                         break
@@ -617,6 +639,8 @@ def _apply_agentv_patch() -> None:
                 if executed_action:
                     with suppress(Exception):
                         _, btn_label = await _robust_click_submit(frame_challenge, self)
+                        if _note_skip(self, btn_label):
+                            break
                         if not await _is_challenge_active(self.page) or "verify" in btn_label or "submit" in btn_label or ("next" not in btn_label and btn_label):
                             logger.info(f"✅ 拖拽挑战提交完成 (按钮={btn_label!r})，结束多轮 crumb 循环")
                             break
@@ -624,6 +648,8 @@ def _apply_agentv_patch() -> None:
                     logger.warning("⚠️ 模型未返回有效 points 或 paths，尝试直接提交")
                     with suppress(Exception):
                         _, btn_label = await _robust_click_submit(frame_challenge, self)
+                        if _note_skip(self, btn_label):
+                            break
                         if not await _is_challenge_active(self.page) or "verify" in btn_label or "submit" in btn_label or ("next" not in btn_label and btn_label):
                             logger.info(f"✅ 拖拽挑战提交完成 (按钮={btn_label!r})，结束多轮 crumb 循环")
                             break

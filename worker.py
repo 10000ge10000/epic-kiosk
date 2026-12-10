@@ -1285,6 +1285,12 @@ ERROR_TYPE_MESSAGES = {
         "hint": "请检查密码后重新托管",
         "nuke": True,  # 需要删除账号
     },
+    # 邮箱未注册（多为邮箱填错）
+    "email_not_found": {
+        "status": "❌ 邮箱未注册 Epic 账号",
+        "hint": "Epic 提示这个邮箱没有账号，请核对邮箱拼写后重新托管",
+        "nuke": True,
+    },
     # 账号被锁定
     "account_locked": {
         "status": "❌ 账号被锁定",
@@ -1328,7 +1334,7 @@ ERROR_TYPE_MESSAGES = {
     # 验证码需要人工处理
     "captcha_manual_required": {
         "status": "⚠️ 需要人工完成验证码",
-        "hint": "Epic 触发了 hCaptcha 动物拖拽题，系统已停止自动重试以避免账号风控，请联系管理员人工完成一次登录",
+        "hint": "Epic 连续给出系统解不了的验证码（如拖拽连线题），系统已停止自动重试以避免账号风控，请联系管理员人工完成一次登录",
         "nuke": False,
     },
     # 验证码已通过，但 Epic 结账结果无法可靠确认

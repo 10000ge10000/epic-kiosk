@@ -519,6 +519,7 @@
         const ERROR_CONFIGS = {
             proxy_unavailable: { title:'网络出口暂时不可用', desc:'这不是您账号的问题。系统的网络出口暂时无法连接，已多次自动重试仍未恢复，请稍后重新提交。', steps:false, icon:'warning', tone:'warning' },
             eula_failed: { title:'需要您帮忙操作一下', desc:'这个账号需要先同意 Epic 的服务协议，系统自动处理失败了。', steps:true, icon:'info', tone:'warning' },
+            email_not_found: { title:'邮箱未注册', desc:'Epic 提示这个邮箱没有账号，多半是邮箱填错了。请核对邮箱拼写后重新提交，密码不用改。', steps:false, icon:'x', tone:'danger' },
             invalid_credentials: { title:'密码错误', desc:'您输入的邮箱或密码不正确，请检查后重新提交。', steps:false, icon:'x', tone:'danger' },
             account_locked: { title:'账号被锁定', desc:'该 Epic 账号已被锁定，请登录 Epic 官网解锁后再试。', steps:true, icon:'lock', tone:'danger' },
             captcha_failed: { title:'验证码识别困难', desc:'系统暂时无法稳定通过验证码，已停止本次操作，稍后可以重新尝试。', steps:false, icon:'warning', tone:'warning' },
