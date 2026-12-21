@@ -100,10 +100,7 @@ def _apply_agentv_patch() -> None:
 
         def patched_init(self, page, agent_config):
             orig_init(self, page, agent_config)
-            # 优化等待 /checkcaptcha/ 结果的超时至 35 秒，避免多图题型超时
-            if hasattr(self, "config"):
-                self.config.RESPONSE_TIMEOUT = 35.0
-                self.config.EXECUTION_TIMEOUT = min(float(getattr(self.config, "EXECUTION_TIMEOUT", 60.0)), 60.0)
+            # config 由多个 Agent 共享，单轮时限只在等待处计算。
             self._total_challenge_rounds = 0
             self._solve_attempt_count = 0
             import os
@@ -260,7 +257,7 @@ def _apply_agentv_patch() -> None:
                     _log_captcha_round(self, "pass")
                     self._cache_validated_captcha_response(passed_cr)
                     return ChallengeSignal.SUCCESS
-                logger.error(f"Challenge execution timed out ({self.config.EXECUTION_TIMEOUT}s)")
+                logger.error(f"Challenge execution timed out ({exec_timeout}s)")
                 _log_captcha_round(self, "exec_timeout")
                 if not await _is_challenge_active(self.page):
                     logger.warning("⚠️ 超时后弹窗已关闭但未收到 pass 响应，拒绝误判为成功")
@@ -341,7 +338,7 @@ def _apply_agentv_patch() -> None:
 
             logger.error(f"等待验证码响应超时 ({response_timeout}s)")
             _log_captcha_round(self, "timeout")
-            return ChallengeSignal.EXECUTION_TIMEOUT
+            return ChallengeSignal.RESPONSE_TIMEOUT
 
         # 深度增强：修复 RoboticArm 提交按钮点击缺陷与抛出 ValueError 导致 refresh_challenge 的致命 Bug
         from hcaptcha_challenger.agent.challenger import RoboticArm
