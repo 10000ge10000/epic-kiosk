@@ -290,7 +290,24 @@ class EpicAuthorization:
                 # 下多数会静默放行，此时 solve 会很快返回而不会真的解题。
                 with suppress(Exception):
                     await self._prepare_hcaptcha_challenge(agent, timeout_ms=8000)
-                result = await HCaptchaChallengerSolver(agent).solve()
+                # Epic may advance before the provider sees a response (including
+                # manual verification). Stop stale work before typing a password.
+                solve = asyncio.create_task(HCaptchaChallengerSolver(agent).solve())
+                sign_in = asyncio.create_task(
+                    self.page.locator("#sign-in").first.wait_for(state="visible", timeout=0)
+                )
+                try:
+                    done, _ = await asyncio.wait(
+                        (solve, sign_in), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if sign_in in done:
+                        await sign_in
+                        return True
+                    result = await solve
+                finally:
+                    for task in (solve, sign_in):
+                        task.cancel()
+                    await asyncio.gather(solve, sign_in, return_exceptions=True)
                 if result.ok:
                     logger.success("✅ 邮箱步骤验证码已通过")
                     # 解题常耗掉大半时限；通过后若总时限恰好用尽，会把已放行的
@@ -304,7 +321,8 @@ class EpicAuthorization:
 
             await self.page.wait_for_timeout(1000)
 
-        return False
+        # A final attempt can exhaust the deadline as the SPA finishes rendering.
+        return await self.page.locator("#sign-in").first.is_visible()
 
     async def _is_animal_pattern_drag_challenge(self) -> bool:
         needle = "put the animal icons into the correct spots to complete the pattern"
