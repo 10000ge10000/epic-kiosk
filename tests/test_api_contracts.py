@@ -74,6 +74,31 @@ class ApiTests(unittest.TestCase):
         store.update_task(self.db, run, state="succeeded")
         return run, token
 
+    def test_shared_namespace_does_not_collapse_distinct_offers(self):
+        now = datetime.now(timezone.utc)
+        offer = {
+            "startDate": (now - timedelta(hours=2)).isoformat(),
+            "endDate": (now + timedelta(hours=2)).isoformat(),
+            "discountSetting": {"discountType": "PERCENTAGE", "discountPercentage": 0},
+        }
+        items = [
+            {
+                "id": key,
+                "namespace": "shared",
+                "title": key,
+                "promotions": {"promotionalOffers": [{"promotionalOffers": [offer]}]},
+                "price": {"totalPrice": {"discountPrice": 0}},
+            }
+            for key in ["a", "b"]
+        ]
+        source = {"data": {"Catalog": {"searchStore": {"elements": items}}}}
+        games = self.main._parse_current_free_games(source)
+        self.assertEqual([g["id"] for g in games], ["a", "b"])
+        self.assertEqual(games[0]["promotion_start"], offer["startDate"])
+        items[0].pop("id")
+        with self.assertRaises(ValueError):
+            self.main._parse_current_free_games(source)
+
     def test_health_and_template(self):
         for path in ("/", "/preview/v4", "/health/ready", "/health/live"):
             self.assertEqual(self.client.get(path).status_code, 200)

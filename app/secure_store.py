@@ -183,6 +183,9 @@ def ensure_schema(db_path: str) -> None:
                 FOREIGN KEY(run_id) REFERENCES task_runs(run_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS shared_promotion_namespaces (
+                namespace TEXT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS promotion_state (
                 singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),
                 cycle_id TEXT NOT NULL,
@@ -495,15 +498,27 @@ def record_game_result(
 def canonicalize_promotion_games(games: list[dict[str, str]]) -> list[dict[str, str]]:
     canonical: dict[str, dict[str, str]] = {}
     for game in games:
-        game_id = str(game.get("id", "")).strip()
-        title = str(game.get("title", "")).strip()
+        game_id = str(game.get("id") or "").strip()
+        title = str(game.get("title") or "").strip()
         if not game_id or not title:
             raise ValueError("Promotion game id and title are required")
         normalized_id = game_id.casefold()
         existing = canonical.get(normalized_id)
         if existing and existing["title"].casefold() != title.casefold():
             raise ValueError("Promotion game id is duplicated with a different title")
-        canonical[normalized_id] = {"id": game_id, "title": title}
+        entry = {"id": game_id, "title": title}
+        if "promotion_start" in game or "promotion_end" in game:
+            for field in ("promotion_start", "promotion_end"):
+                stamp = datetime.fromisoformat(str(game.get(field)))
+                if stamp.tzinfo is None:
+                    raise ValueError("Promotion times must include a timezone")
+                entry[field] = stamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
+            if entry["promotion_start"] >= entry["promotion_end"]:
+                raise ValueError("Invalid promotion window")
+            entry["namespace"] = str(game.get("namespace") or "").strip().casefold()
+        if existing and existing != entry:
+            raise ValueError("Conflicting promotion records")
+        canonical[normalized_id] = entry
     if not canonical:
         raise ValueError("At least one promotion game is required")
     # 结果表按标题存储。两个不同商品同名时，单条证据不能用作两份。
@@ -514,7 +529,16 @@ def canonicalize_promotion_games(games: list[dict[str, str]]) -> list[dict[str, 
 
 def promotion_cycle_id(games: list[dict[str, str]]) -> str:
     canonical = canonicalize_promotion_games(games)
-    identity = [game["id"].casefold() for game in canonical]
+    if any("promotion_start" in g for g in canonical):
+        if not all("promotion_start" in g for g in canonical):
+            raise ValueError("Mixed promotion formats")
+        identity = ["offer-v2", *[
+            [g["namespace"], g["id"].casefold(), g["promotion_start"], g["promotion_end"]]
+            for g in canonical
+        ]]
+    else:
+        # 旧记录保留原始摘要，只有显式迁移才改变历史归属。
+        identity = [game["id"].casefold() for game in canonical]
     payload = json.dumps(identity, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -537,10 +561,29 @@ def set_active_promotion_cycle(
     games_json = json.dumps(canonical, ensure_ascii=True, sort_keys=True)
     now = utc_now()
     with connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         previous = conn.execute(
-            "SELECT cycle_id FROM promotion_state WHERE singleton_id=1"
+            "SELECT cycle_id, games_json FROM promotion_state WHERE singleton_id=1"
         ).fetchone()
         changed = not previous or previous["cycle_id"] != cycle_id
+        if previous and changed and "promotion_start" in canonical[0]:
+            legacy = json.loads(previous["games_json"])
+            if any("promotion_start" not in g for g in legacy) and (
+                {g["id"].casefold() for g in legacy} & {g["namespace"] for g in canonical}
+            ):
+                raise ValueError("Legacy promotion requires explicit reconciliation")
+            for g in canonical:
+                if g["namespace"] and any(
+                    item.get("namespace") == g["namespace"] and item["id"] != g["id"]
+                    for item in legacy
+                ):
+                    conn.execute("INSERT OR IGNORE INTO shared_promotion_namespaces VALUES (?)",
+                                 (g["namespace"],))
+        if len({g.get("namespace") for g in canonical}) < len(canonical):
+            for g in canonical:
+                ns = g.get("namespace")
+                if ns and sum(x.get("namespace") == ns for x in canonical) > 1:
+                    conn.execute("INSERT OR IGNORE INTO shared_promotion_namespaces VALUES (?)", (ns,))
         conn.execute(
             """
             INSERT INTO promotion_state(singleton_id, cycle_id, games_json, updated_at)
@@ -553,6 +596,116 @@ def set_active_promotion_cycle(
             (cycle_id, games_json, now),
         )
     return cycle_id, changed
+
+
+def split_legacy_cycle(db_path: str, games: list[dict[str, str]], *, apply: bool = False) -> dict:
+    """拆分被复用的单商品周期。默认在事务内演练，原任务时间、状态和游戏证据不变。"""
+    current = canonicalize_promotion_games(games)
+    if len(current) != 1 or not current[0].get("namespace"):
+        raise ValueError("Expected one verified active offer")
+    game = current[0]
+    start = datetime.fromisoformat(game["promotion_start"])
+    end = datetime.fromisoformat(game["promotion_end"])
+    if not start <= datetime.now(timezone.utc) < end:
+        raise ValueError("Inactive offer")
+    new_id = promotion_cycle_id(current)
+    with connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        active = conn.execute("SELECT * FROM promotion_state WHERE singleton_id=1").fetchone()
+        if not active:
+            raise ValueError("Missing active promotion")
+        old_id = active["cycle_id"]
+        if old_id == new_id:
+            return {"changed": False}
+        old_games = json.loads(active["games_json"])
+        if (len(old_games) != 1 or old_games[0]["id"].casefold() != game["namespace"]
+                or old_games[0]["title"].casefold() != game["title"].casefold()
+                or promotion_cycle_id(old_games) != old_id or "promotion_start" in old_games[0]):
+            raise ValueError("Legacy promotion mismatch")
+        rows = conn.execute(
+            """SELECT run_id, created_at, retry_data, mode, state FROM task_runs
+               WHERE CASE WHEN json_valid(retry_data) THEN json_extract(retry_data,'$.cycle_id') END=?""",
+            (old_id,),
+        ).fetchall()
+        if not rows:
+            raise ValueError("Missing legacy tasks")
+        mapped = {}
+        for row in rows:
+            if row["mode"] != "claim" or row["state"] not in TERMINAL_TASK_STATES:
+                raise ValueError("Unresolved legacy task")
+            data = json.loads(row["retry_data"])
+            # 旧版重试记录可能只保存结束时间，不把它当作完整的新格式。
+            original = data["expected_games"]
+            expected = canonicalize_promotion_games(
+                [{"id": item["id"], "title": item["title"]} for item in original]
+            )
+            if len(expected) != 1 or expected[0]["id"].casefold() != game["namespace"]:
+                raise ValueError("Conflicting historical offer")
+            title = expected[0]["title"].casefold()
+            created = datetime.fromisoformat(row["created_at"])
+            if created >= end:
+                raise ValueError("Timestamp outside snapshot")
+            if created >= start and title == game["title"].casefold():
+                if original[0].get("promotion_end") and datetime.fromisoformat(
+                    original[0]["promotion_end"]
+                ) != end:
+                    raise ValueError("Current promotion expiry mismatch")
+                target = new_id
+                data["legacy_expected_games"] = original
+                data["expected_games"] = current
+            else:
+                # 历史活动没有可核实的商品编号和起止时间，单独归档，禁止冒充现行商品。
+                target = "archive:" + hashlib.sha256(
+                    json.dumps([old_id, title]).encode()
+                ).hexdigest()
+            data["legacy_cycle_id"] = old_id
+            data["cycle_id"] = target
+            mapped[row["run_id"]] = (target, title)
+            conn.execute("UPDATE task_runs SET retry_data=? WHERE run_id=?",
+                         (json.dumps(data, sort_keys=True), row["run_id"]))
+        counts = {}
+        for table in ("claim_cycle_assignments", "claim_cycle_completions"):
+            entries = conn.execute(f"SELECT * FROM {table} WHERE cycle_id=?", (old_id,)).fetchall()
+            counts[table] = len(entries)
+            for entry in entries:
+                run = entry["run_id"]
+                target, title = mapped[run]
+                if table == "claim_cycle_completions":
+                    expected = json.loads(entry["expected_games_json"])
+                    if len(expected) != 1 or expected[0]["title"].casefold() != title:
+                        raise ValueError("Completion mismatch")
+                    evidence = conn.execute(
+                        """SELECT game_title FROM task_game_results WHERE run_id=?
+                           AND status IN ('claimed','owned')""", (run,)
+                    ).fetchall()
+                    if title not in {x[0].strip().casefold() for x in evidence}:
+                        raise ValueError("Completion lacks direct evidence")
+                    if target == new_id:
+                        conn.execute("""UPDATE claim_cycle_completions SET expected_games_json=?
+                                        WHERE cycle_id=? AND run_id=?""",
+                                     (json.dumps(current, sort_keys=True), old_id, run))
+                conn.execute(f"UPDATE {table} SET cycle_id=? WHERE cycle_id=? AND run_id=?",
+                             (target, old_id, run))
+        conn.execute("INSERT OR IGNORE INTO shared_promotion_namespaces VALUES (?)",
+                     (game["namespace"],))
+        conn.execute("UPDATE promotion_state SET cycle_id=?,games_json=?,updated_at=? WHERE singleton_id=1",
+                     (new_id, json.dumps(current, sort_keys=True), utc_now()))
+        if conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("Foreign key check failed")
+        result = dict(changed=True, applied=apply, tasks=len(mapped),
+                      groups=len(set(t[0] for t in mapped.values())), **counts)
+        if not apply:
+            conn.rollback()
+        return result
+
+
+def needs_order_review(conn: sqlite3.Connection, cycle_id: str) -> bool:
+    # 旧订单只按 namespace 证明归属。已知复用时禁止据此自动认领。
+    return bool(conn.execute(
+        """SELECT 1 FROM promotion_state p, json_each(p.games_json) g
+           JOIN shared_promotion_namespaces n ON n.namespace=json_extract(g.value,'$.namespace')
+           WHERE p.cycle_id=? LIMIT 1""", (cycle_id,)
+    ).fetchone())
 
 
 def create_cycle_assignments(
@@ -587,6 +740,8 @@ def create_cycle_assignments(
         ).fetchone()
         if not active or active["cycle_id"] != cycle_id:
             raise RuntimeError("Promotion cycle changed before scheduling")
+        if needs_order_review(conn, cycle_id):
+            return []
         rows = conn.execute(
             """
             SELECT a.email
@@ -658,13 +813,16 @@ def reported_error(error_type: str | None, hint: str | None) -> str | None:
     return error_type
 
 
-def cycle_progress(db_path: str, *, details: bool = False) -> dict[str, int] | None:
+def cycle_progress(db_path: str, *, details: bool = False) -> dict[str, Any] | None:
     """分母只取当前分配，所有分类互斥。旧周期孤立的完成记录不计入。"""
     with connect(db_path) as conn:
         conn.create_function("reported_error", 2, reported_error, deterministic=True)
         row = conn.execute(
             """
-            SELECT COUNT(a.email) AS total, COUNT(c.email) AS done,
+            SELECT p.cycle_id, p.games_json, COUNT(a.email) AS total, COUNT(c.email) AS done,
+                   (SELECT COUNT(*) FROM accounts acc WHERE acc.credential_ciphertext IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM claim_cycle_assignments ca
+                                    WHERE ca.email=acc.email AND ca.cycle_id=p.cycle_id)) AS missing,
                    COUNT(CASE WHEN c.email IS NULL
                               AND reported_error(tr.error_type, tr.hint)='region_unavailable'
                               AND tr.state IN ('failed','manual_required') THEN 1 END) AS unavailable,
@@ -683,9 +841,10 @@ def cycle_progress(db_path: str, *, details: bool = False) -> dict[str, int] | N
             GROUP BY p.cycle_id
             """
         ).fetchone()
+        review = bool(row and needs_order_review(conn, row["cycle_id"]))
     if row is None:
         return None
-    result = {"done": row["done"], "total": row["total"]}
+    result = {"done": row["done"], "total": row["total"] + row["missing"]}
     if details:
         for key in ("unavailable", "manual", "pending"):
             result[key] = row[key]
@@ -693,6 +852,12 @@ def cycle_progress(db_path: str, *, details: bool = False) -> dict[str, int] | N
             row[key] for key in ("done", "unavailable", "manual", "pending")
         )
         result["age_seconds"] = max(0, row["age_seconds"] or 0)
+        result["unattempted"] = row["missing"]
+        result["review_only"] = review
+        games = json.loads(row["games_json"])
+        result["titles"] = [g["title"] for g in games]
+        if games and all(g.get("promotion_end") for g in games):
+            result["ends_at"] = min(g["promotion_end"] for g in games)
     return result
 
 
@@ -722,7 +887,7 @@ def retry_uncompleted_cycle_assignments(
         active = conn.execute(
             "SELECT cycle_id FROM promotion_state WHERE singleton_id=1"
         ).fetchone()
-        if not active or active["cycle_id"] != cycle_id:
+        if not active or active["cycle_id"] != cycle_id or needs_order_review(conn, cycle_id):
             return []
 
         rows = conn.execute(

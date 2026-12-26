@@ -230,7 +230,7 @@
             .design-v4 .view-lead > div:first-child { width:calc(100% - 295px); }
         }
         .cycle-row { grid-column:1 / -1; display:flex; gap:12px; flex-wrap:wrap; align-items:center; padding:13px 18px; background:#fff; border:1px solid #D4E2F2; border-radius:14px; color:#345578; font-size:13px; font-variant-numeric:tabular-nums; }
-        .cycle-row strong { color:#153B6D; font-weight:800; }
+        .cycle-row strong { overflow-wrap:anywhere; color:#153B6D; font-weight:800; }
         .cycle-row progress { flex:1 1 100px; height:8px; max-width:260px; appearance:none; border-radius:8px; background:#DEEAFA; overflow:hidden; }
         .cycle-row progress::-webkit-progress-bar { background:#DEEAFA; }
         .cycle-row progress::-webkit-progress-value { background:#276DFF; border-radius:8px; }
@@ -662,12 +662,16 @@
             if (!progress?.total) return;
             const {done,total,unavailable,manual,pending,failed} = progress;
             document.getElementById('cycle-result').textContent = '本期已完成 ' + done + ' / ' + total;
+            if (progress.titles?.length) {
+                document.getElementById('cycle-result').textContent =
+                    progress.titles.join(' / ') + ' · 本期已完成 ' + done + ' / ' + total;
+            }
             const bar = document.getElementById('cycle-bar');
             bar.max = total;
             bar.value = done;
             const details = document.getElementById('cycle-details');
             const groups = [
-                [pending, '待处理'], [unavailable, '地区不可用'],
+                [progress.unattempted, '未执行'], [pending, '待处理'], [unavailable, '平台或地区不可用'],
                 [manual, '需人工处理'], [failed, '未成功'],
             ].filter(([n]) => n > 0).map(([n,label]) => {
                 const category = document.createElement('span');
@@ -689,6 +693,7 @@
             if (hb === null || hb === undefined || hb > 180) setServiceState('unavailable','调度器离线');
             else if (data.deployment_paused) setServiceState('checking','服务更新中');
             else if (data.proxy_breaker_open) setServiceState('unavailable','出口不可用·已暂停领取');
+            else if (data.cycle_progress?.review_only) setServiceState('checking','商品归属需核对');
             else if (data.claim_stalled) setServiceState('unavailable','领取异常·长时间无成功');
             else if (wt && wh === 0) setServiceState('unavailable','出口暂不可用');
             else if (wt && wh !== null && wh < wt) setServiceState('checking',`出口降级 ${wh}/${wt}`);

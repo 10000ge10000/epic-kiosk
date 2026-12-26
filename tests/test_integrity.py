@@ -1,6 +1,7 @@
 """独立临时库回归测试。不读取宿主机的账号或密钥。"""
 
 import json
+from datetime import datetime, timedelta, timezone
 import tempfile
 import threading
 import unittest
@@ -43,6 +44,99 @@ class StoreTests(unittest.TestCase):
     def query(self, sql, args=()):
         with db.connect(self.path) as conn:
             return conn.execute(sql, args).fetchone()
+
+    def offer(self):
+        now = datetime.now(timezone.utc)
+        return {
+            "id": "offer-1",
+            "namespace": "common",
+            "title": "Game A",
+            "promotion_start": (now - timedelta(hours=1)).isoformat(),
+            "promotion_end": (now + timedelta(hours=1)).isoformat(),
+        }
+
+    def test_shared_namespace_and_repeated_offer_have_distinct_cycles(self):
+        game = self.offer()
+        other = dict(game, id="offer-2", title="Game B")
+        again = dict(
+            game, promotion_end=(datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+        )
+        self.assertEqual(len({db.promotion_cycle_id([g]) for g in (game, other, again)}), 3)
+        self.assertEqual(db.promotion_cycle_id([game, other]), db.promotion_cycle_id([other, game]))
+        self.assertEqual(
+            db.promotion_cycle_id([game]), db.promotion_cycle_id([dict(game, title="翻译")])
+        )
+        self.assertEqual(
+            db.promotion_cycle_id([game]),
+            db.promotion_cycle_id(
+                [dict(game, promotion_end=game["promotion_end"].replace("+00:00", "Z"))]
+            ),
+        )
+
+    def test_partial_or_conflicting_window_rejected(self):
+        game = self.offer()
+        for fields in (
+            {"promotion_start": None},
+            {"promotion_start": game["promotion_end"]},
+            {"promotion_end": "2025-01-01T00:00:00"},
+        ):
+            with self.assertRaises(ValueError):
+                db.promotion_cycle_id([dict(game, **fields)])
+
+    def test_split_dry_run_and_replay_preserve_evidence(self):
+        game = self.offer()
+        old = [{"id": "common", "title": "Game A"}]
+        cycle, _ = db.set_active_promotion_cycle(self.path, old)
+        [(run, _)] = db.create_cycle_assignments(
+            self.path, cycle, old, start_at=1, batch_size=1, batch_interval_seconds=0
+        )
+        db.record_game_result(self.path, run, "Game A", "owned")
+        self.assertTrue(db.mark_cycle_complete_if_ready(self.path, run))
+        db.update_task(self.path, run, state="succeeded")
+        previous, _ = db.create_task_run(self.path, self.cipher, self.email, "claim")
+        db.update_task(
+            self.path,
+            previous,
+            state="failed",
+            retry_data={
+                "cycle_id": cycle,
+                "expected_games": [
+                    {"id": "common", "title": "Older", "promotion_end": game["promotion_start"]}
+                ],
+            },
+        )
+        with self.assertRaises(ValueError):
+            db.set_active_promotion_cycle(self.path, [game])
+        self.assertEqual(db.split_legacy_cycle(self.path, [game])["groups"], 2)
+        self.assertEqual(db.get_active_promotion_cycle(self.path)[0], cycle)
+        self.assertTrue(db.split_legacy_cycle(self.path, [game], apply=True)["changed"])
+        self.assertFalse(db.split_legacy_cycle(self.path, [game], apply=True)["changed"])
+        self.assertEqual(db.cycle_progress(self.path), {"done": 1, "total": 1})
+        self.assertEqual(self.query("SELECT COUNT(*) FROM task_game_results")[0], 1)
+        successor = dict(game, id="offer-2", title="Game B")
+        new, _ = db.set_active_promotion_cycle(self.path, [successor])
+        self.assertEqual(db.cycle_progress(self.path, details=True)["unattempted"], 1)
+        self.assertEqual(
+            db.create_cycle_assignments(
+                self.path, new, [successor], start_at=1, batch_size=1, batch_interval_seconds=0
+            ),
+            [],
+        )
+
+    def test_split_rejects_in_flight_and_expired_offer(self):
+        game = self.offer()
+        old = [{"id": "common", "title": "Game A"}]
+        cycle, _ = db.set_active_promotion_cycle(self.path, old)
+        db.create_cycle_assignments(
+            self.path, cycle, old, start_at=1, batch_size=1, batch_interval_seconds=0
+        )
+        with self.assertRaises(ValueError):
+            db.split_legacy_cycle(self.path, [game], apply=True)
+        with self.assertRaises(ValueError):
+            db.split_legacy_cycle(
+                self.path, [dict(game, promotion_end=game["promotion_start"])], apply=True
+            )
+        self.assertEqual(db.get_active_promotion_cycle(self.path)[0], cycle)
 
     def test_unicode_secret_comparison(self):
         for supplied, expected in ((self.value, True), ("另一段测试", False)):

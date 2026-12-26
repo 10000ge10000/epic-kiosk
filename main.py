@@ -996,13 +996,16 @@ async def refresh_promotion_cycle() -> None:
             return
         candidate = max(samples, key=len)
         active = get_active_promotion_cycle(DB_PATH)
-        if active and len(candidate) < len(active[1]):
+        if active and (len(candidate) < len(active[1]) or (
+            "promotion_start" in candidate[0] and
+            canonicalize_promotion_games(candidate) != active[1]
+        )):
             sample_ids = {
                 json.dumps(canonicalize_promotion_games(sample), sort_keys=True)
                 for sample in samples
             }
             if len(samples) < 3 or len(sample_ids) != 1:
-                print("Promotion refresh deferred: smaller promotion set is not stable")
+                print("Promotion refresh deferred: promotion samples disagree")
                 return
 
         cycle_id, changed = set_active_promotion_cycle(DB_PATH, candidate)
@@ -1422,7 +1425,7 @@ def _cycle_progress_snapshot() -> dict | None:
     progress = cycle_progress(DB_PATH, details=True)
     if progress is None:
         return None
-    return {**progress, "ends_at": r.get(PROMOTION_ENDS_AT_KEY)}
+    return {"ends_at": r.get(PROMOTION_ENDS_AT_KEY), **progress}
 
 
 def _heartbeat_age() -> int | None:
@@ -1554,9 +1557,9 @@ def _parse_current_free_games(data: dict) -> list[dict[str, str]]:
                 product_slug = mapping["pageSlug"]
                 break
         namespace = str(item.get("namespace", "")).strip()
-        stable_id = namespace or str(product_slug).strip() or str(item.get("title", "")).strip()
-        if not stable_id:
-            continue
+        stable_id = str(item.get("id") or "").strip()
+        if not stable_id or not str(item.get("title") or "").strip():
+            raise ValueError("Offer identity missing")
         games.append(
             {
                 "id": stable_id,
@@ -1574,9 +1577,12 @@ def _parse_current_free_games(data: dict) -> list[dict[str, str]]:
                 .get("fmtPrice", {})
                 .get("originalPrice", "免费"),
                 "description": (item.get("description") or "")[:100],
-                "promotion_end": active_offer.get("endDate", ""),
+                "promotion_start": active_offer["startDate"],
+                "promotion_end": active_offer["endDate"],
             }
         )
+    if games:
+        canonicalize_promotion_games(games)
     unique = {game["id"].casefold(): game for game in games}
     return [unique[key] for key in sorted(unique)]
 
@@ -1612,7 +1618,7 @@ async def _fetch_current_free_game_samples() -> list[list[dict[str, str]]]:
 
 @app.get("/api/free_games")
 async def get_free_games():
-    cache_key = "cache:free_games:v2"
+    cache_key = "cache:free_games:v3"
     cached = await asyncio.to_thread(r.get, cache_key)
     if cached:
         with suppress(TypeError, ValueError, KeyError):
