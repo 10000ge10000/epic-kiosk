@@ -77,20 +77,43 @@ def guard(page, url, blocked):
             raise Stop("session_invalid")
 
 
+def response_stop(response, *, document=False):
+    if response is None:
+        return "navigation_failed"
+    if response.headers.get("cf-mitigated") == "challenge":
+        return "verification_required"
+    if response.status == 429:
+        return "rate_limited"
+    if response.status == 401:
+        return "session_invalid"
+    if response.status == 403:
+        return "document_denied" if document else "frame_denied"
+    if document and response.status != 200:
+        if response.status == 407:
+            return "proxy_auth_required"
+        if response.status >= 500:
+            return "upstream_error"
+        return "product_http_error"
+    return None
+
+
 def collect(page, game, url):
     blocked = []
 
     def watch(response):
-        if response.request.is_navigation_request() and response.status in (401, 403, 429):
-            blocked.append("access_limited")
+        if response.request.is_navigation_request():
+            reason = response_stop(response)
+            if reason:
+                blocked.append(reason)
 
     page.on("response", watch)
     page.on("popup", lambda _: blocked.append("verification_required"))
     page.on("dialog", lambda _: blocked.append("verification_required"))
     page.set_default_timeout(3500)
     response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    if not response or response.status != 200:
-        raise Stop("access_limited")
+    reason = response_stop(response, document=True)
+    if reason:
+        raise Stop(reason)
     phase = "initial"
     deadline = time.monotonic() + 36
     while time.monotonic() < deadline:

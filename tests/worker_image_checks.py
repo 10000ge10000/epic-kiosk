@@ -46,6 +46,29 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
             timeout=45,
         )
 
+    def test_access_denial_categories(self):
+        from app.session_claim import response_stop
+        from types import SimpleNamespace
+
+        for status, reason in [
+            (401, "session_invalid"),
+            (403, "document_denied"),
+            (407, "proxy_auth_required"),
+            (429, "rate_limited"),
+            (503, "upstream_error"),
+            (200, None),
+        ]:
+            self.assertEqual(
+                response_stop(SimpleNamespace(status=status, headers={}), document=True), reason
+            )
+        self.assertEqual(
+            response_stop(
+                SimpleNamespace(status=403, headers={"cf-mitigated": "challenge"}), document=True
+            ),
+            "verification_required",
+        )
+        self.assertEqual(response_stop(SimpleNamespace(status=403, headers={})), "frame_denied")
+
     def test_browser_version_guard(self):
         from app.session_claim import check_profile_version, Stop
 
