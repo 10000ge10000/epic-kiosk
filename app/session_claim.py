@@ -147,6 +147,12 @@ def collect(page, game, url):
     raise Stop("session_unconfirmed" if phase == "initial" else "unconfirmed")
 
 
+def check_profile_version(compatibility, browser_version):
+    version = re.search(r"LastVersion=(\d+)", compatibility)
+    if not version or int(version[1]) != int(browser_version.split(".")[0]):
+        raise Stop("profile_incompatible")
+
+
 def run(request):
     from playwright.sync_api import sync_playwright
 
@@ -155,10 +161,21 @@ def run(request):
         raise Stop("session_missing")
     game = request["game"]
     url = resolve_product(game, request["catalog"])
+    metadata = path / "compatibility.ini"
+    if not metadata.is_file() or metadata.is_symlink():
+        raise Stop("profile_incompatible")
+    from playwright import __file__ as package
+
+    releases = json.loads((Path(package).parent / "driver/package/browsers.json").read_text())
+    browser_version = next(
+        b["browserVersion"] for b in releases["browsers"] if b["name"] == "firefox"
+    )
+    check_profile_version(metadata.read_text(), browser_version)
     with sync_playwright() as pw:
         browser = pw.firefox.launch_persistent_context(
             user_data_dir=str(path),
             headless=True,
+            timeout=15000,
             proxy={"server": request["proxy"]},
             firefox_user_prefs={"signon.rememberSignons": False, "signon.autofillForms": False},
         )

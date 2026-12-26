@@ -267,7 +267,11 @@ PY
 
 # 使用 Playwright 自带的标准 Firefox。运行用户只需读取浏览器文件。
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
-RUN cp -a /root/.cache/ms-playwright /opt/playwright && chmod -R a+rX /opt/playwright
+RUN python3 -m venv /opt/session-browser \
+    && /opt/session-browser/bin/pip install --no-cache-dir playwright==1.65.0 \
+    && /opt/session-browser/bin/playwright install firefox \
+    && chmod -R a+rX /opt/playwright
+ENV SESSION_BROWSER_PYTHON=/opt/session-browser/bin/python
 
 # 只包含运行所需的 Python 源码。
 COPY --chown=1002:1002 app/*.py ./app/

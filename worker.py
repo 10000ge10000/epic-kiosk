@@ -1935,6 +1935,7 @@ def run_task(task_data):
             r.set("last_task:info", json.dumps(last_task, ensure_ascii=False), ex=86400)
 
 SESSION_STOPS = {
+    "profile_incompatible": "浏览器资料版本不匹配",
     "session_missing": "缺少已有登录资料",
     "session_invalid": "需要重新登录",
     "verification_required": "需要本人验证或确认",
@@ -1969,7 +1970,7 @@ def _session_browser(profile, game):
            if k in os.environ}
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "app.session_claim"], timeout=100, env=env,
+            [os.environ.get("SESSION_BROWSER_PYTHON",sys.executable), "-m", "app.session_claim"], timeout=100, env=env,
             input=json.dumps(dict(profile=str(profile), game=game, catalog=catalog["data"], proxy=proxy)),
             capture_output=True, text=True, check=True,
         )
