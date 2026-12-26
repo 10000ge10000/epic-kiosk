@@ -265,6 +265,10 @@ if import_count != 1 or text.count(old) != 1:
 target.write_text(text.replace(old, new, 1), encoding="utf-8")
 PY
 
+# 使用 Playwright 自带的标准 Firefox。运行用户只需读取浏览器文件。
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+RUN cp -a /root/.cache/ms-playwright /opt/playwright && chmod -R a+rX /opt/playwright
+
 # 只包含运行所需的 Python 源码。
 COPY --chown=1002:1002 app/*.py ./app/
 COPY --chown=1002:1002 app/services/*.py ./app/services/

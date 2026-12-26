@@ -12,6 +12,42 @@ from services.epic_games_service import EpicGames, RegionUnavailableError
 
 
 class ImageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_synthetic_verification_does_not_click(self):
+        import asyncio
+        from playwright.sync_api import sync_playwright
+        from app.session_claim import guard, Stop
+
+        def check():
+            with sync_playwright() as pw:
+                firefox = pw.firefox.launch()
+                try:
+                    page = firefox.new_page()
+                    for content, reason in [
+                        ("<button>Sign In</button>", "session_invalid"),
+                        ("<dialog open>Verification code</dialog>", "verification_required"),
+                        ("<p>Enter your age</p>", "verification_required"),
+                        ("<p>Unavailable in your platform or region</p>", "region_unavailable"),
+                    ]:
+                        page.set_content(content)
+                        with self.assertRaisesRegex(Stop, reason):
+                            guard(page, page.url, [])
+                finally:
+                    firefox.close()
+
+        await asyncio.to_thread(check)
+
+    async def test_stock_browser_stops_before_verification(self):
+        from playwright.async_api import async_playwright
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as profile:
+            async with async_playwright() as pw:
+                ctx = await pw.firefox.launch_persistent_context(profile, headless=True)
+                try:
+                    self.assertEqual(ctx.pages[0].url, "about:blank")
+                finally:
+                    await ctx.close()
+
     async def test_verify_mode_emits_explicit_marker_and_skips_claim(self):
         browser = MagicMock()
         browser.__aenter__.return_value.pages = [object()]

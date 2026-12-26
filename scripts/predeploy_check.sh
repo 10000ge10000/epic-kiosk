@@ -63,7 +63,7 @@ docker run --rm --network none --user 1002:1002 --read-only \
     --tmpfs /usr/local/lib/python3.12/site-packages/hcaptcha_challenger/logs:uid=1002,gid=1002,size=16m \
     -w /app -e PYTHONPATH=/app:/app/app -e PYTHONDONTWRITEBYTECODE=1 -e DATA_DIR=/app/data \
     -e EPIC_CREDENTIAL_KEYS -e INTERNAL_API_TOKEN -e ENABLE_APSCHEDULER=false \
-    -e GEMINI_API_KEY=not_used -e MPLCONFIGDIR=/tmp/matplotlib -e ALERT_WEBHOOK_URL= \
+    -e GEMINI_API_KEY=not_used -e HOME=/tmp -e MPLCONFIGDIR=/tmp/matplotlib -e ALERT_WEBHOOK_URL= \
     --entrypoint python3 "$worker" -m unittest discover -s tests -p worker_image_checks.py
 
 # 临时 Redis 只监听独立匿名卷中的 Unix socket，容器退出时 Docker 自动回收卷。

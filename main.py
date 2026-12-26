@@ -143,6 +143,7 @@ PROMOTION_REFRESH_INTERVAL_SECONDS = max(
     300, int(os.getenv("PROMOTION_REFRESH_INTERVAL_SECONDS", "3600"))
 )
 SCHEDULED_TASK_QUEUE = "task_scheduled_queue"
+SESSION_ONLY = os.getenv("SESSION_ONLY", "false").lower() == "true"
 # 读接口每 IP 每分钟配额。前端正常节奏是 system_stats 每 30 秒一次 +
 # 任务进行中 tasks/{id} 每 1.5 秒一次，一分钟约 42 次，留足余量。
 API_READ_RATE_PER_MINUTE = max(1, int(os.getenv("API_READ_RATE_PER_MINUTE", "120")))
@@ -558,6 +559,8 @@ def deposit(account: Account, request: Request):
     2. 验证已存储账号的密码（防止恶意覆盖）
     3. 记录 IP 提交的账号数量（防止恶意刷量）
     """
+    if SESSION_ONLY:
+        return {"status": "degraded", "msg": "当前只使用已有登录状态，已暂停新登录。"}
     email = normalize_email(account.email)
     password = account.password
     client_ip = request.client.host
@@ -1027,8 +1030,9 @@ async def refresh_promotion_cycle() -> None:
             start_at=int(datetime.now(timezone.utc).timestamp()),
             batch_size=CLAIM_BATCH_SIZE,
             batch_interval_seconds=CLAIM_BATCH_INTERVAL_SECONDS,
+            session_only=SESSION_ONLY,
         )
-        retried = retry_uncompleted_cycle_assignments(
+        retried = [] if SESSION_ONLY else retry_uncompleted_cycle_assignments(
             DB_PATH,
             cycle_id,
             candidate,
@@ -1386,16 +1390,17 @@ scheduler.add_job(
     replace_existing=True,
 )
 
-scheduler.add_job(
-    probe_warp_egresses,
-    "interval",
-    seconds=WARP_PROBE_INTERVAL_SECONDS,
-    next_run_time=datetime.now() + timedelta(seconds=30),
-    id="warp-egress-probe",
-    replace_existing=True,
-    max_instances=1,
-    coalesce=True,
-)
+if not SESSION_ONLY:
+    scheduler.add_job(
+        probe_warp_egresses,
+        "interval",
+        seconds=WARP_PROBE_INTERVAL_SECONDS,
+        next_run_time=datetime.now() + timedelta(seconds=30),
+        id="warp-egress-probe",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
 
 scheduler.add_job(
     sweep_orphan_profiles,
@@ -1408,16 +1413,17 @@ scheduler.add_job(
     coalesce=True,
 )
 
-scheduler.add_job(
-    recycle_warp_egress,
-    "interval",
-    seconds=WARP_RECYCLE_INTERVAL_SECONDS,
-    next_run_time=datetime.now() + timedelta(minutes=30),
-    id="warp-egress-recycle",
-    replace_existing=True,
-    max_instances=1,
-    coalesce=True,
-)
+if not SESSION_ONLY:
+    scheduler.add_job(
+        recycle_warp_egress,
+        "interval",
+        seconds=WARP_RECYCLE_INTERVAL_SECONDS,
+        next_run_time=datetime.now() + timedelta(minutes=30),
+        id="warp-egress-recycle",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
 
 # --- 📊 系统状态与免费游戏 API ---
 
@@ -1425,6 +1431,8 @@ def _cycle_progress_snapshot() -> dict | None:
     progress = cycle_progress(DB_PATH, details=True)
     if progress is None:
         return None
+    if SESSION_ONLY:
+        progress["review_only"] = False
     return {"ends_at": r.get(PROMOTION_ENDS_AT_KEY), **progress}
 
 
@@ -1527,6 +1535,7 @@ def get_system_stats():
         "warp_healthy": warp_healthy,
         "warp_total": warp_total,
         "proxy_breaker_open": snapshot["proxy_breaker_open"],
+        "session_only": SESSION_ONLY,
         "deployment_paused": bool(r.exists(DEPLOY_PAUSE)),
         "last_success_age_seconds": snapshot["last_success_age_seconds"],
         "claim_stalled": conditions["zero_success"][0],

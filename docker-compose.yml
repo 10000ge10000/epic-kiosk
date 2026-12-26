@@ -65,6 +65,7 @@ services:
       - ./data:/app/data
     environment:
       - REDIS_HOST=redis
+      - SESSION_ONLY=true
       - TZ=Asia/Shanghai
       - ENABLE_APSCHEDULER=true
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-172.22.0.1}
@@ -141,6 +142,7 @@ services:
       - ./data:/app/app/volumes
     environment:
       - REDIS_HOST=redis
+      - SESSION_ONLY=true
       - REDIS_SOCKET_TIMEOUT_SECONDS=20
       - TZ=Asia/Shanghai
       - PYTHONUNBUFFERED=1

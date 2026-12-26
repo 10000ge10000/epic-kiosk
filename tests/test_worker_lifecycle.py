@@ -98,6 +98,59 @@ class WorkerTests(unittest.TestCase):
     def game(title, status):
         return "GAME_RESULT:" + json.dumps({"title": title, "status": status})
 
+    def test_session_mode_rejects_login_before_decryption(self):
+        run, _ = store.create_task_run(self.path, self.cipher, self.email, "verify", self.value)
+        with (
+            patch.object(self.worker, "SESSION_ONLY", True),
+            patch.object(self.worker, "load_task_context") as load,
+        ):
+            self.worker._consume_task(json.dumps({"run_id": run}), None)
+        load.assert_not_called()
+        self.ensure_warp_ready.assert_not_called()
+        self.assertEqual(self.result(run), ("manual_required", "session_only"))
+
+    def test_session_verification_stops_without_fallback(self):
+        from datetime import datetime, timedelta, timezone
+
+        self.create("claim")
+        now = datetime.now(timezone.utc)
+        games = [
+            dict(
+                id="offer",
+                title="A",
+                namespace="shared",
+                promotion_start=(now - timedelta(hours=1)).isoformat(),
+                promotion_end=(now + timedelta(hours=1)).isoformat(),
+            )
+        ]
+        cycle, _ = store.set_active_promotion_cycle(self.path, games)
+        with store.connect(self.path) as conn:
+            conn.execute("INSERT INTO shared_promotion_namespaces VALUES ('shared')")
+        [(run, _)] = store.create_cycle_assignments(
+            self.path,
+            cycle,
+            games,
+            start_at=1,
+            batch_size=1,
+            batch_interval_seconds=0,
+            session_only=True,
+        )
+        store.update_task(self.path, run, state="queued")
+        with (
+            patch.object(self.worker, "SESSION_ONLY", True),
+            patch.object(self.worker, "load_task_context") as load,
+            patch.object(
+                self.worker, "_session_browser", return_value="verification_required"
+            ) as check,
+        ):
+            self.worker._consume_task(json.dumps({"run_id": run}), None)
+        load.assert_not_called()
+        check.assert_called_once()
+        self.ensure_warp_ready.assert_not_called()
+        self.cache.zadd.assert_not_called()
+        self.report_success.assert_not_called()
+        self.assertEqual(self.result(run), ("manual_required", "verification_required"))
+
     def test_legacy_failure_preserves_saved_account_and_profile(self):
         result = self.simulate(["context cookies is not available"], "claim")
         self.assertEqual(result, ("manual_required", "session_invalid"))

@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import json
 import redis
@@ -37,6 +38,7 @@ from app.secure_store import (
 )
 
 # Redis
+SESSION_ONLY = os.getenv("SESSION_ONLY", "false").lower() == "true"
 redis_host = os.getenv("REDIS_HOST", "localhost")
 REDIS_SOCKET_TIMEOUT_SECONDS = max(
     15, int(os.getenv("REDIS_SOCKET_TIMEOUT_SECONDS", "20"))
@@ -1007,10 +1009,10 @@ def report_success(email, game_title, run_id=None):
 
     ⚠️ 重要：内部 API 调用必须禁用代理，否则会被 WARP 拦截导致 503 错误
     """
-    filename = scrape_and_download_image(game_title)
+    filename = None if SESSION_ONLY else scrape_and_download_image(game_title)
 
     # 显式禁用代理，确保内部服务请求不被 WARP 拦截
-    no_proxy = {"http": None, "https": None}
+    no_proxy = {"http": None, "https": None, "all": None}
     headers = {"Authorization": f"Bearer {INTERNAL_API_TOKEN}"}
 
     for attempt in range(3):
@@ -1932,7 +1934,90 @@ def run_task(task_data):
             }
             r.set("last_task:info", json.dumps(last_task, ensure_ascii=False), ex=86400)
 
-def _consume_task(payload: str, cipher: CredentialCipher) -> None:
+SESSION_STOPS = {
+    "session_missing": "缺少已有登录资料",
+    "session_invalid": "需要重新登录",
+    "verification_required": "需要本人验证或确认",
+    "session_unconfirmed": "未能确认登录状态",
+    "offer_expired": "促销已结束",
+    "access_limited": "商店限制访问",
+    "region_unavailable": "平台或地区不可用",
+    "purchase_review_required": "需核对价格或操作",
+    "unconfirmed": "未确认入库",
+    "offer_unverified": "商品或活动时间不匹配",
+    "browser_error": "浏览器执行异常",
+    "driver_crash": "浏览器驱动断连",
+    "session_timeout": "等待页面超时",
+    "report_failed": "入库记录待核对",
+    "session_only": "当前禁止自动登录",
+}
+
+
+def _session_browser(profile, game):
+    # 只允许容器预配置的一个出口，不读取任务中的代理或执行任何失败切换。
+    proxy = os.environ.get("HTTPS_PROXY")
+    if not proxy or proxy != os.environ.get("HTTP_PROXY"):
+        return "access_limited"
+    with requests.Session() as client:
+        client.trust_env = False
+        response = client.get(f"{WEB_BASE_URL}/api/free_games", timeout=15, allow_redirects=False)
+        response.raise_for_status()
+        catalog = response.json()
+    if catalog.get("status") != "success":
+        return "offer_unverified"
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "TZ", "PLAYWRIGHT_BROWSERS_PATH")
+           if k in os.environ}
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "app.session_claim"], timeout=100, env=env,
+            input=json.dumps(dict(profile=str(profile), game=game, catalog=catalog["data"], proxy=proxy)),
+            capture_output=True, text=True, check=True,
+        )
+        return json.loads(proc.stdout)["result"]
+    except subprocess.TimeoutExpired:
+        return "session_timeout"
+
+
+def _session_task(run_id):
+    with connect(DB_PATH) as conn:
+        row = conn.execute(
+            """SELECT t.mode,t.email,t.retry_data,a.profile_id,p.games_json,p.cycle_id
+               FROM task_runs t LEFT JOIN accounts a ON a.email=t.email
+               LEFT JOIN claim_cycle_assignments s ON s.run_id=t.run_id AND s.email=t.email
+               LEFT JOIN promotion_state p ON p.cycle_id=s.cycle_id WHERE t.run_id=?""",
+            (run_id,),
+        ).fetchone()
+    task = {"run_id":run_id,"email":row["email"]}
+    def stop(reason):
+        if reason not in SESSION_STOPS:
+            reason="browser_error"
+        set_task_feedback(task,state="manual_required",error_type=reason,
+                          status="已跳过本次执行，"+SESSION_STOPS[reason])
+    data = json.loads(row["retry_data"])
+    if row["mode"]!="claim" or not data.get("session_only"):
+        return stop("session_only")
+    if not row["games_json"] or row["cycle_id"] != data.get("cycle_id"):
+        return stop("offer_expired")
+    if not row["profile_id"]:
+        return stop("session_missing")
+    profile=safe_profile_path(os.path.join(DATA_DIR,"user_data"),row["profile_id"])
+    for game in json.loads(row["games_json"]):
+        try:
+            status=_session_browser(profile,game)
+        except Exception as exc:
+            print(f"Session check interrupted: {type(exc).__name__}")
+            return stop("browser_error")
+        if status not in ("owned","claimed"):
+            return stop(status)
+        record_game_result(DB_PATH,run_id,game["title"],status)
+        if not report_success(row["email"],game["title"],run_id):
+            return stop("report_failed")
+    if not mark_cycle_complete_if_ready(DB_PATH,run_id):
+        return stop("unconfirmed")
+    set_task_feedback(task,state="succeeded",status="商品已确认在库")
+
+
+def _consume_task(payload: str, cipher: CredentialCipher | None) -> None:
     try:
         run_id = parse_run_id(payload)
     except (ValueError, TypeError):
@@ -1953,6 +2038,16 @@ def _consume_task(payload: str, cipher: CredentialCipher) -> None:
             return
         r.expire(owner_key, TASK_LOCK_SECONDS)
         r.delete(f"retry_pending:{run_id}")
+        if SESSION_ONLY:
+            _mark_main_loop_alive(time.monotonic())
+            try:
+                r.set("active_task:info", json.dumps({"started_at":int(time.time()), "mode":"claim"}), ex=TASK_LOCK_SECONDS)
+                _session_task(run_id)
+            finally:
+                _mark_main_loop_alive(None)
+                with suppress(redis.RedisError):
+                    r.delete("active_task:info")
+            return
         context = load_task_context(DB_PATH, cipher, run_id)
         if not task_cycle_is_active(DB_PATH, context.retry_data):
             update_task(DB_PATH, run_id, state="failed", error_type="cycle_obsolete",
@@ -1988,7 +2083,7 @@ def main_loop():
         reconciled = reconcile_stale_running_tasks(DB_PATH, queued_ids=_pending_run_ids())
         if reconciled > 0:
             print(f"🧹 启动自愈：已将 {reconciled} 个异常中断的历史 running 任务标记为 failed")
-    cipher = CredentialCipher.from_environment()
+    cipher = None if SESSION_ONLY else CredentialCipher.from_environment()
     threading.Thread(target=worker_heartbeat_loop, name="worker-heartbeat", daemon=True).start()
     while True:
         _mark_main_loop_alive()
@@ -2000,7 +2095,7 @@ def main_loop():
                 continue
             move_due_scheduled_tasks()
             move_due_retry_tasks()
-            if proxy_breaker_open():
+            if not SESSION_ONLY and proxy_breaker_open():
                 time.sleep(PROXY_BREAKER_POLL_SECONDS)
                 continue
             task = r.blpop("task_queue", timeout=10)

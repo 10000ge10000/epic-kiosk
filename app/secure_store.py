@@ -716,6 +716,8 @@ def create_cycle_assignments(
     start_at: int,
     batch_size: int,
     batch_interval_seconds: int,
+    session_only: bool = False,
+    limit: int | None = None,
 ) -> list[tuple[str, int]]:
     if batch_size < 1 or batch_interval_seconds < 0:
         raise ValueError("Invalid claim batch configuration")
@@ -726,6 +728,7 @@ def create_cycle_assignments(
         {
             "cycle_id": cycle_id,
             "expected_games": canonical,
+            "session_only": session_only,
             "target_games": [game["title"] for game in canonical],
         },
         ensure_ascii=True,
@@ -740,8 +743,17 @@ def create_cycle_assignments(
         ).fetchone()
         if not active or active["cycle_id"] != cycle_id:
             raise RuntimeError("Promotion cycle changed before scheduling")
-        if needs_order_review(conn, cycle_id):
+        if needs_order_review(conn, cycle_id) and not session_only:
             return []
+        if session_only:
+            now_utc = datetime.now(timezone.utc)
+            if not all(
+                g.get("promotion_start")
+                and datetime.fromisoformat(g["promotion_start"]) <= now_utc
+                < datetime.fromisoformat(g["promotion_end"])
+                for g in canonical
+            ):
+                return []
         rows = conn.execute(
             """
             SELECT a.email
@@ -756,6 +768,8 @@ def create_cycle_assignments(
             """,
             (cycle_id, cycle_id),
         ).fetchall()
+        if limit is not None:
+            rows = rows[:max(0, limit)]
         for index, row in enumerate(rows):
             run_id = str(uuid.uuid4())
             scheduled_for = int(start_at + (index // batch_size) * batch_interval_seconds)

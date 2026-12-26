@@ -690,6 +690,13 @@
             // 用户照常提交而任务永远躺在队列里。现在把调度器心跳、队列积压
             // 和 WARP 出口健康一并纳入判断。
             renderCycle(data.cycle_progress);
+            if (data.session_only && !activeTask) {
+                const start = document.getElementById('btn-deposit');
+                start.disabled = true;
+                start.textContent = '仅使用已有登录状态';
+                document.querySelector('.passport-copy').textContent =
+                    '已暂停新登录。需要验证时跳过并记录，不会自动输入密码。';
+            }
             if (hb === null || hb === undefined || hb > 180) setServiceState('unavailable','调度器离线');
             else if (data.deployment_paused) setServiceState('checking','服务更新中');
             else if (data.proxy_breaker_open) setServiceState('unavailable','出口不可用·已暂停领取');
