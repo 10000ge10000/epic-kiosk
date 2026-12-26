@@ -1,0 +1,14 @@
+# 只安装本地回归测试需要的依赖。浏览器、云端凭据和真实服务均不需要。
+pytest>=8.3,<10
+fakeredis[lua]>=2.30,<3
+ruff>=0.12,<1
+fastapi==0.139.2
+starlette==1.3.1
+httpx==0.28.1
+pydantic==2.13.4
+redis==8.0.1
+apscheduler==3.11.3
+jinja2==3.1.6
+cryptography==49.0.0
+loguru==0.7.3
+requests>=2.32,<3

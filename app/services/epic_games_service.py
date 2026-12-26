@@ -12,7 +12,6 @@ import time
 from contextlib import asynccontextmanager, suppress
 from enum import Enum
 from json import JSONDecodeError
-from pathlib import Path
 from typing import Any, List
 
 import httpx
@@ -20,18 +19,18 @@ from hcaptcha_challenger.agent import AgentV
 from hcaptcha_challenger.models import ChallengeSignal
 from loguru import logger
 from playwright.async_api import Page
-from playwright.async_api import expect, TimeoutError, FrameLocator
+from playwright.async_api import TimeoutError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt
 
 from models import OrderItem, Order
 from models import PromotionGame
 from settings import settings, RUNTIME_DIR
+from safety import PurchaseReviewRequired, check_free_action, driver_disconnected, free_offer
 
 URL_CLAIM = "https://store.epicgames.com/en-US/free-games"
 URL_LOGIN = (
     f"https://www.epicgames.com/id/login?lang=en-US&noHostRedirect=true&redirectUrl={URL_CLAIM}"
 )
-URL_CART = "https://store.epicgames.com/en-US/cart"
 URL_CART_SUCCESS = "https://store.epicgames.com/en-US/cart/success"
 URL_ORDER_HISTORY = "https://www.epicgames.com/account/v2/payment/ajaxGetOrderHistory"
 
@@ -138,6 +137,10 @@ class GameCollectResult(Enum):
     # 失败：验证码通过，但无法确认订单完成或商品入库
     CHECKOUT_FAILED = "checkout_failed"
 
+    # 失败：Epic 商品页提示该账号所属地区不提供此游戏；换出口、重试都无效
+    REGION_UNAVAILABLE = "region_unavailable"
+    PURCHASE_REVIEW_REQUIRED = "purchase_review_required"
+
     # 失败：未知错误
     UNKNOWN_ERROR = "unknown_error"
 
@@ -154,6 +157,13 @@ class GameCollectResult(Enum):
 class CloudflareBlockedException(RuntimeError):
     """当前节点出口 IP 被 Cloudflare 拦截 (5秒盾 / Turnstile)。"""
     pass
+
+
+REGION_UNAVAILABLE_TEXT = "unavailable in your platform or region"
+
+
+class RegionUnavailableError(RuntimeError):
+    """至少一个目标商品在该账号所在地区不可用。"""
 
 
 class PageNavigationTimeout(RuntimeError):
@@ -391,19 +401,7 @@ def _is_captcha_error(err: Exception | str) -> bool:
 
 
 def _is_driver_disconnect_error(err: Exception | str) -> bool:
-    message = str(err).lower()
-    return any(
-        keyword in message
-        for keyword in (
-            "connection closed while reading from the driver",
-            "browsercontext.close: connection closed",
-            "cannot read properties of undefined",
-            "target page, context or browser has been closed",
-            "targetclosederror",
-            "playwright/driver",
-            "node.js v",
-        )
-    )
+    return driver_disconnected(err) or "cannot read properties of undefined" in str(err).lower()
 
 
 def _is_cloudflare_block(status: int, headers: dict) -> bool:
@@ -513,13 +511,6 @@ async def _fetch_order_items(page: Page) -> List[OrderItem]:
 
 def get_promotions() -> List[PromotionGame]:
     """获取周免游戏数据"""
-    def is_discount_game(prot: dict) -> bool | None:
-        with suppress(KeyError, IndexError, TypeError):
-            offers = prot["promotions"]["promotionalOffers"][0]["promotionalOffers"]
-            for i, offer in enumerate(offers):
-                if offer["discountSetting"]["discountPercentage"] == 0:
-                    return True
-
     promotions: List[PromotionGame] = []
     cache_key = RUNTIME_DIR.joinpath("promotions.json")
     expected_count = 0
@@ -537,7 +528,7 @@ def get_promotions() -> List[PromotionGame]:
 
     # Get store promotion data and <this week free> games
     for e in data["data"]["Catalog"]["searchStore"]["elements"]:
-        if not is_discount_game(e):
+        if free_offer(e) is None:
             continue
 
         # -----------------------------------------------------------
@@ -741,7 +732,7 @@ class EpicAgent:
 
     async def _save_store_session_debug(self, reason: str) -> None:
         """商店登录态判定失败时保存现场：截图、URL、各域 Cookie 名（不含值）。"""
-        if os.getenv("EPIC_DISABLE_DEBUG_ARTIFACTS") == "1":
+        if os.getenv("EPIC_DISABLE_DEBUG_ARTIFACTS", "1") != "0":
             return
         debug_dir = RUNTIME_DIR.joinpath("login_debug")
         with suppress(Exception):
@@ -924,6 +915,10 @@ class EpicAgent:
             except Exception as e:
                 logger.exception(e)
                 error_message = str(e).lower()
+                if isinstance(e, PurchaseReviewRequired):
+                    return GameCollectResult.PURCHASE_REVIEW_REQUIRED
+                if isinstance(e, RegionUnavailableError):
+                    return GameCollectResult.REGION_UNAVAILABLE
                 if isinstance(e, CloudflareBlockedException) or "cloudflare" in error_message:
                     return GameCollectResult.CLOUDFLARE_BLOCKED
                 if isinstance(e, PageNavigationTimeout):
@@ -1302,7 +1297,7 @@ class EpicGames:
 
     @staticmethod
     async def _save_checkout_debug(page: Page, reason: str) -> None:
-        if os.getenv("EPIC_DISABLE_DEBUG_ARTIFACTS") == "1":
+        if os.getenv("EPIC_DISABLE_DEBUG_ARTIFACTS", "1") != "0":
             logger.warning("Disk pressure active; skip checkout debug artifacts")
             return
         safe_reason = re.sub(r"[^a-zA-Z0-9_.-]+", "_", reason).strip("_") or "unknown"
@@ -1518,6 +1513,13 @@ class EpicGames:
         return any(order.namespace == namespace for order in self._orders)
 
     @staticmethod
+    async def _page_region_unavailable(page: Page) -> bool:
+        with suppress(Exception):
+            text = await page.locator("main, body").first.inner_text(timeout=3000)
+            return REGION_UNAVAILABLE_TEXT in (text or "").lower()
+        return False
+
+    @staticmethod
     def _emit_game_result(title: str, status: str) -> None:
         payload = json.dumps({"title": title, "status": status}, ensure_ascii=False)
         logger.info(f"GAME_RESULT:{payload}")
@@ -1610,14 +1612,12 @@ class EpicGames:
 
         try:
             await button.wait_for(state="visible", timeout=10000)
+            check_free_action(await button.inner_text(timeout=2000))
             async with EpicGames._network_probe(page, "product_page_cta"):
                 await _await_with_cleanup(
                     button.click(timeout=10000, no_wait_after=True), timeout=11
                 )
-            # clicked_text 仅用于日志。此前它排在点击之前，按钮 hydration 慢导致
-            # text_content 超时就会让整个点击段被 abort —— 点击根本没派发，结账
-            # surface 自然不开（Mechanism C 的确定性子集）。改为点击后用 suppress 读取，
-            # 慢读绝不再中止点击。
+            # 点击后的文本仅用于日志。
             with suppress(Exception):
                 clicked_text = (await button.text_content(timeout=2000) or "").strip()
             logger.info(f"商品页 CTA 常规点击完成: {clicked_text!r}")
@@ -1628,93 +1628,21 @@ class EpicGames:
                 _metric_inc("checkout_surface_pending_total")
                 logger.warning("⚠️ 商品页 CTA 已进入 pending 状态，跳过重复 fallback")
                 raise CheckoutInitializationPending("Epic checkout initialization remained pending")
-        except (CheckoutInitializationPending, AccountConfirmationRequired):
+        except (CheckoutInitializationPending, AccountConfirmationRequired, PurchaseReviewRequired):
             raise
         except Exception as click_error:
             logger.warning(f"⚠️ 商品页 CTA 常规点击失败: {click_error}")
 
-        try:
-            # 单一受控 fallback：同步派发一组完整指针事件，不创建延迟
-            # timer，也不再组合键盘/force/多次点击。
-            # camoufox 中 `view: window` 导致 `MouseEvent 'view' member does not implement
-            # interface Window`。去掉 view（默认即为 window），并把 textContent 读取
-            # 放到点击后、用 suppress 保护，避免 hydration 慢导致 fallback 也被 abort。
-            result = await _await_with_cleanup(
-                page.evaluate(
-                    """(selector) => {
-                        const button = document.querySelector(selector);
-                        if (!button || button.disabled) return {clicked: false, reason: 'missing_or_disabled'};
-                        button.scrollIntoView({block: 'center', inline: 'center'});
-                        const rect = button.getBoundingClientRect();
-                        const init = {
-                            bubbles: true,
-                            cancelable: true,
-                            clientX: rect.left + rect.width / 2,
-                            clientY: rect.top + rect.height / 2,
-                        };
-                        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-                            button.dispatchEvent(new MouseEvent(type, init));
-                        }
-                        button.click();
-                        return {clicked: true};
-                    }""",
-                    PRODUCT_CTA_CSS,
-                ),
-                timeout=6,
-            )
-            if not result or not result.get("clicked"):
-                raise RuntimeError(f"fallback click 未命中: {result}")
-            _metric_inc("click_fallback_total")
-            logger.info(f"商品页 CTA fallback click 完成: {result.get('text', '').strip()!r}")
-            await page.wait_for_timeout(2000)
-            if await _confirm_surface("fallback click", timeout_ms=30000):
-                return
-        except AccountConfirmationRequired:
-            raise
-        except Exception as fallback_error:
-            logger.warning(f"⚠️ 商品页 CTA fallback click 失败: {fallback_error}")
-
+        # 页面未给出确认时不再使用其他按钮或合成事件重放点击。
         raise RuntimeError("product page cta click did not open checkout surface")
 
     @staticmethod
     async def _click_checkout_cta(container: Any, button: Any) -> None:
-        """结账 CTA：普通点击 + 同步完整鼠标指针事件双重派发，确保穿透 React 事件系统。"""
-        # 1. 尝试使用 evaluate 派发原生完整指针事件链
-        try:
-            clicked = await _await_with_cleanup(
-                button.evaluate(
-                    """(btn) => {
-                        if (btn.disabled) return false;
-                        btn.scrollIntoView({block: 'center', inline: 'center'});
-                        const rect = btn.getBoundingClientRect();
-                        const init = {
-                            bubbles: true,
-                            cancelable: true,
-                            clientX: rect.left + rect.width / 2,
-                            clientY: rect.top + rect.height / 2,
-                        };
-                        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-                            btn.dispatchEvent(new MouseEvent(type, init));
-                        }
-                        btn.click();
-                        return true;
-                    }"""
-                ),
-                timeout=5,
-            )
-            if clicked:
-                logger.info("结账 CTA DOM 完整事件链派发成功")
-        except Exception as eval_err:
-            logger.debug(f"结账 CTA DOM 事件派发跳过: {eval_err}")
-
-        # 2. 结合 Playwright 真实光标物理点击（force=True 绕过遮罩检测，避免被透明容器拦截卡死 8 秒）
-        try:
-            await _await_with_cleanup(
-                button.click(timeout=3000, force=True, no_wait_after=True), timeout=4
-            )
-            logger.info("结账 CTA 常规物理点击完成")
-        except Exception as click_error:
-            logger.warning(f"⚠️ 结账 CTA 物理点击异常: {click_error}")
+        """只接受明确的加入库操作，禁止支付、通用确认和重复派发。"""
+        check_free_action(await button.inner_text(timeout=2000), checkout=True)
+        if await button.is_disabled(timeout=1000):
+            raise PurchaseReviewRequired("结账操作不可用")
+        await _await_with_cleanup(button.click(timeout=3000, no_wait_after=True), timeout=4)
 
     @staticmethod
     async def _has_visible_hcaptcha_challenge(page: Page, timeout_ms: int = 4000) -> bool:
@@ -1925,15 +1853,6 @@ class EpicGames:
             load_tag = " [⏳ 处理中 Spinner 激活]" if is_loading else ""
             logger.info(f"🔁 等待入库确认: 第 {attempt} 次复核，剩余约 {remaining}s{load_tag}")
 
-            # 如果连续 3 次（约 9s）未确认成功，且当前无 Loading Spinner 且无可见验证码遮挡，结账按钮依然可见且未禁用，执行一次补点提交
-            if container and attempt == 3 and not is_loading:
-                if not await self._has_visible_hcaptcha_challenge(page, timeout_ms=200):
-                    with suppress(Exception):
-                        retry_btn = container.locator("button:has-text('Add to library'), button:has-text('Place Order')").first
-                        if await retry_btn.is_visible(timeout=200) and not await retry_btn.is_disabled(timeout=200):
-                            logger.info("🔄 复核期间结账按钮仍可见可用且无验证码遮挡，执行补点提交...")
-                            await EpicGames._click_checkout_cta(container, retry_btn)
-
             await asyncio.sleep(interval_ms / 1000)
 
         if await self._is_cloudflare_challenge(page):
@@ -1977,36 +1896,6 @@ class EpicGames:
             if await self._handle_device_not_supported_modal(page) or await self._handle_eula_modal(page):
                 wpc, payment_btn = await self._active_purchase_container(page)
 
-            with suppress(Exception):
-                shot_path = RUNTIME_DIR.joinpath("checkout_debug_instant.png")
-                await page.screenshot(path=str(shot_path))
-                RUNTIME_DIR.joinpath("checkout_debug_instant.html").write_text(
-                    await page.content(), encoding="utf-8"
-                )
-                for idx, fr in enumerate(page.frames):
-                    if "/purchase" in (fr.url or "").lower() or fr != page.main_frame:
-                        with suppress(Exception):
-                            fr_html = await fr.content()
-                            RUNTIME_DIR.joinpath(f"checkout_debug_frame_{idx}.html").write_text(
-                                fr_html, encoding="utf-8"
-                            )
-                logger.info(f"🧾 [即时结账调试] 快照与 frame 结构已保存至 {RUNTIME_DIR}")
-
-            with suppress(Exception):
-                if hasattr(wpc, "locator"):
-                    cb_count = await wpc.locator("input[type='checkbox'], [role='checkbox']").count()
-                    if cb_count > 0:
-                        logger.info(f"🔎 结账容器内发现 {cb_count} 个复选框:")
-                        for i in range(cb_count):
-                            cb = wpc.locator("input[type='checkbox'], [role='checkbox']").nth(i)
-                            checked = await cb.is_checked()
-                            visible = await cb.is_visible()
-                            label_text = ""
-                            with suppress(Exception):
-                                parent = cb.locator("xpath=..")
-                                label_text = (await parent.text_content(timeout=500) or "").strip()
-                            logger.info(f"    复选框[{i}]: visible={visible} checked={checked} text={label_text!r}")
-
             # 等待初始页面 Loading Spinner 消失（最长 8 秒），确保 order-preview 和 Talon 初始化完成
             with suppress(Exception):
                 spinner = wpc.locator("div.css-kp23du, svg[aria-label='loading'], svg[role='progressbar']").first
@@ -2021,25 +1910,6 @@ class EpicGames:
 
             await asyncio.sleep(2)
             await asyncio.sleep(1.5)
-            with suppress(Exception):
-                safe_title = re.sub(r"[^a-zA-Z0-9_.-]+", "_", product_url.split("/")[-1])
-                await page.screenshot(path=str(RUNTIME_DIR.joinpath(f"checkout_debug_post_{safe_title}.png")))
-                RUNTIME_DIR.joinpath(f"checkout_debug_post_{safe_title}.html").write_text(
-                    await page.content(), encoding="utf-8"
-                )
-                for idx, fr in enumerate(page.frames):
-                    with suppress(Exception):
-                        fr_html = await fr.content()
-                        RUNTIME_DIR.joinpath(f"checkout_debug_post_{safe_title}_frame_{idx}.html").write_text(
-                            fr_html, encoding="utf-8"
-                        )
-                logger.info(f"🧾 [即时结账调试] 点击后现场已落盘: {safe_title}")
-
-            # _click_checkout_cta 用 no_wait_after=True，"常规点击完成"只表示事件已派发，
-            # 不代表 Epic 受理了订单。实测成功与失败运行在点击段的日志逐字相同，
-            # 无法区分"点击生效"与"点击被吞"。这里记录点击后 2s 的按钮与页面状态；
-            # 无法区分"点击生效"与"点击被吞"。这里记录点击后 1.5s 的按钮与页面状态；
-            # 抛异常（元素已脱离）本身也是有效信号，说明 iframe 确实发生了变更。
             try:
                 post_text = (await payment_btn.text_content(timeout=1000) or "").strip()
                 post_disabled = await payment_btn.is_disabled(timeout=1000)
@@ -2126,7 +1996,7 @@ class EpicGames:
                         if new_captcha_detected:
                             continue
                         # 未出现新验证码也未入库：退出 3 轮抢跑循环，直接交由下方 35s
-                        # _wait_for_checkout_confirmation（含 Spinner 观测、单次补点与 reload 核验）收尾。
+                        # _wait_for_checkout_confirmation（含 Spinner 观测与 reload 核验）收尾。
                         break
 
                 # 3. 重新探测最新结账容器与按钮
@@ -2136,21 +2006,11 @@ class EpicGames:
                         wpc, payment_btn = latest_wpc, latest_btn
 
                 btn_visible = False
-                btn_disabled = True
                 with suppress(Exception):
                     btn_visible = await payment_btn.is_visible(timeout=500)
-                    if btn_visible:
-                        btn_disabled = await payment_btn.is_disabled(timeout=500)
 
-                # 若按钮可用且无可见验证码遮罩阻挡，进行提交
-                if btn_visible and not btn_disabled:
-                    if not await self._has_visible_hcaptcha_challenge(page, timeout_ms=300):
-                        logger.info(f"⚡ 结账按钮可用，立即提交结账 CTA (第 {round_idx} 轮)...")
-                        async with EpicGames._network_probe(page, f"checkout_cta_round_{round_idx}"):
-                            with suppress(Exception):
-                                await self._click_checkout_cta(wpc, payment_btn)
-                        await asyncio.sleep(2.0)
-                elif not btn_visible:
+                # 首次提交后只观察结果，网络抖动时不重复提交。
+                if not btn_visible:
                     if await self._confirm_checkout_success(
                         page, product_url, namespace, allow_page_reload=False
                     ):
@@ -2194,7 +2054,7 @@ class EpicGames:
                 raise RuntimeError(f"captcha checkout verification failed: {challenge_error}")
 
         except Exception as err:
-            if isinstance(err, (PageNavigationTimeout, CloudflareBlockedException)):
+            if isinstance(err, (PageNavigationTimeout, CloudflareBlockedException, PurchaseReviewRequired)):
                 raise
             if _is_captcha_error(err):
                 raise RuntimeError(f"captcha checkout verification failed: {err}") from err
@@ -2263,11 +2123,9 @@ class EpicGames:
             purchase_btn = page.locator(PRODUCT_CTA_SELECTOR).first
             # 不再使用 //aside//button 之类的通用回退：它可能命中 Wishlist/Share，
             # 随后按按钮文本做出错误判断。找不到主 CTA 就如实记为 failed。
-            cta_candidate_selectors = [PRODUCT_CTA_SELECTOR]
 
             # 2. 检查按钮可见性与状态（渐进式轮询最多 30 秒，含 Cloudflare 盾检测）
             active_btn = None
-            is_owned = False
             start_wait = time.time()
             max_wait_seconds = 30.0
 
@@ -2275,25 +2133,11 @@ class EpicGames:
                 while time.time() - start_wait < max_wait_seconds:
                     # 优先检测是否遭遇 Cloudflare 5秒盾拦截
                     if await EpicGames._is_cloudflare_challenge(page):
-                        with suppress(Exception):
-                            await page.screenshot(path="/app/app/volumes/runtime/cf_blocked.png")
-                            Path("/app/app/volumes/runtime/cf_blocked.html").write_text(await page.content(), encoding="utf-8")
                         logger.error(f"🛡️ 检测到该出口节点被 Cloudflare 拦截 (5秒盾)，出口 IP 可能已被风控: {promotion.title}")
                         raise CloudflareBlockedException(f"Cloudflare 5秒盾拦截: {promotion.title}")
 
                     if await purchase_btn.is_visible(timeout=500):
                         active_btn = purchase_btn
-                        break
-
-                    for sel in cta_candidate_selectors[1:]:
-                        try:
-                            cand = page.locator(sel).first
-                            if await cand.is_visible(timeout=300):
-                                active_btn = cand
-                                break
-                        except Exception:
-                            continue
-                    if active_btn is not None:
                         break
 
                     # 已移除"整页文本含 In Library/Owned 即判已拥有"的兜底：
@@ -2315,27 +2159,15 @@ class EpicGames:
 
                     await asyncio.sleep(0.8)
 
-                if is_owned:
-                    logger.success("✅ 游戏已在库中")
-                    outcomes[promotion.title] = "owned"
-                    self._emit_game_result(promotion.title, "owned")
-                    continue
-
                 if active_btn is None:
                     if await EpicGames._is_cloudflare_challenge(page):
                         raise CloudflareBlockedException(f"Cloudflare 5秒盾拦截 (超时后复核): {promotion.title}")
-                    with suppress(Exception):
-                        await page.screenshot(path="/app/app/volumes/runtime/not_found_btn.png")
-                        dump_html = await page.content()
-                        Path("/app/app/volumes/runtime/not_found_btn.html").write_text(dump_html, encoding="utf-8")
                     logger.warning(f"⚠️ 找不到购买按钮 (已等待 {int(time.time() - start_wait)}s)")
-                    page_text = ""
-                    with suppress(Exception):
-                        page_text = (await page.locator("main, body").first.inner_text(timeout=3000) or "").lower()
-                    if "unavailable in your platform or region" in page_text:
-                        # 账号所属地区不提供该游戏，换出口重试无效（11-20~24 两个账号换遍出口仍如此）。
-                        logger.error("FAILURE_SIGNATURE:product:region_unavailable")
+                    if await EpicGames._page_region_unavailable(page):
                         logger.warning(f"⚠️ 该游戏在此账号地区不可领取: {promotion.title}")
+                        outcomes[promotion.title] = "region_unavailable"
+                        self._emit_game_result(promotion.title, "region_unavailable")
+                        continue
                     outcomes[promotion.title] = "failed"
                     self._emit_game_result(promotion.title, "failed")
                     continue
@@ -2366,7 +2198,7 @@ class EpicGames:
             logger.info(f"📋 按钮状态: '{btn_text}' | 禁用: {is_disabled}")
 
             # 5. 根据状态判断
-            if any(s in btn_text_upper for s in ["IN LIBRARY", "OWNED"]):
+            if btn_text_upper in {"IN LIBRARY", "OWNED"}:
                 logger.success(f"✅ 游戏已在库中")
                 outcomes[promotion.title] = "owned"
                 self._emit_game_result(promotion.title, "owned")
@@ -2378,12 +2210,10 @@ class EpicGames:
                 self._emit_game_result(promotion.title, "failed")
                 continue
 
-            if "CART" in btn_text_upper:
-                logger.info(f"🛒 加入购物车")
-                await self._click_product_page_cta(page, expect_checkout=False)
-                has_pending_cart_items = True
-                outcomes[promotion.title] = "cart"
-                continue
+            # 不对购物车、购买、预购、未知或禁用的按钮执行下单。
+            if is_disabled:
+                raise PurchaseReviewRequired("商品按钮不可用")
+            check_free_action(btn_text)
 
             # 6. 尝试领取
             # 单个游戏的结账/验证码失败不应中断整轮任务；记录失败后继续处理后续游戏。
@@ -2417,7 +2247,7 @@ class EpicGames:
                     promotion.namespace,
                 )
             except Exception as err:
-                if isinstance(err, PageNavigationTimeout):
+                if isinstance(err, (PageNavigationTimeout, PurchaseReviewRequired)):
                     raise
                 if _is_driver_disconnect_error(err):
                     raise RuntimeError(f"driver checkout failed: {err}") from err
@@ -2440,6 +2270,11 @@ class EpicGames:
                     raise
                 except Exception as verify_error:
                     logger.debug(f"checkout durable-state recovery skipped: {verify_error}")
+                if await EpicGames._page_region_unavailable(page):
+                    logger.warning(f"⚠️ 该游戏在此账号地区不可领取: {promotion.title}")
+                    outcomes[promotion.title] = "region_unavailable"
+                    self._emit_game_result(promotion.title, "region_unavailable")
+                    continue
                 logger.warning(f"⚠️ 游戏领取失败，继续处理其他周免游戏: {promotion.title} - {err}")
                 status = "deferred" if "provider_timeout" in str(err) else "unconfirmed"
                 outcomes[promotion.title] = status
@@ -2456,81 +2291,12 @@ class EpicGames:
 
         return has_pending_cart_items, outcomes
 
-    async def _empty_cart(self, page: Page, wait_rerender: int = 30) -> bool | None:
-        has_paid_free = False
-        try:
-            cards = await page.query_selector_all("//div[@data-testid='offer-card-layout-wrapper']")
-            for card in cards:
-                is_free = await card.query_selector("//span[text()='Free']")
-                if not is_free:
-                    has_paid_free = True
-                    wishlist_btn = await card.query_selector(
-                        "//button//span[text()='Move to wishlist']"
-                    )
-                    await wishlist_btn.click()
-
-            if has_paid_free and wait_rerender:
-                wait_rerender -= 1
-                await page.wait_for_timeout(2000)
-                return await self._empty_cart(page, wait_rerender)
-            return True
-        except TimeoutError as err:
-            logger.warning(f"清空购物车失败: {err}")
-            return False
-
-    async def _purchase_free_game(self, max_attempts: int = 2) -> bool:
-        last_error: Exception | None = None
-        for attempt in range(1, max_attempts + 1):
-            await _goto_or_raise(self.page, URL_CART, timeout=30000)
-            logger.debug("Move ALL paid games from the shopping cart out")
-            await self._empty_cart(self.page)
-
-            agent = AgentV(page=self.page, agent_config=settings)
-            try:
-                await self.page.click("//button//span[text()='Check Out']")
-                await self._agree_license(self.page)
-                logger.debug("Move to webPurchaseContainer iframe")
-                wpc, payment_btn = await self._active_purchase_container(self.page)
-                logger.debug("Click payment button")
-                await self._uk_confirm_order(wpc)
-                if await payment_btn.is_visible():
-                    await payment_btn.click(force=True)
-                await agent.wait_for_challenge()
-                await self.page.wait_for_url(f"{URL_CART_SUCCESS}**", timeout=30000)
-                return True
-            except Exception as err:
-                last_error = err
-                if _is_driver_disconnect_error(err):
-                    raise RuntimeError(f"driver cart checkout failed: {err}") from err
-                if self.page.url.startswith(URL_CART_SUCCESS):
-                    return True
-                logger.warning(f"⚠️ 购物车结账失败 [{attempt}/{max_attempts}]: {err}")
-                if attempt < max_attempts:
-                    await self.page.reload()
-
-        if last_error and (
-            "captcha" in str(last_error).lower() or "challenge" in str(last_error).lower()
-        ):
-            raise RuntimeError(f"captcha cart checkout failed: {last_error}")
-        return False
-
     @retry(retry=retry_if_exception_type(TimeoutError), stop=stop_after_attempt(2), reraise=True)
     async def collect_weekly_games(self, promotions: List[PromotionGame]):
         has_cart_items, outcomes = await self.add_promotion_to_cart(self.page, promotions)
 
         if has_cart_items:
-            cart_success = await self._purchase_free_game()
-            cart_promotions = [p for p in promotions if outcomes.get(p.title) == "cart"]
-            if cart_success:
-                for promotion in cart_promotions:
-                    outcomes[promotion.title] = "claimed"
-                    self._emit_game_result(promotion.title, "claimed")
-                logger.success("🎉 购物车游戏领取成功")
-            else:
-                for promotion in cart_promotions:
-                    outcomes[promotion.title] = "failed"
-                    self._emit_game_result(promotion.title, "failed")
-                logger.error("❌ 购物车游戏领取失败")
+            raise PurchaseReviewRequired("请自行检查购物车内的商品")
 
         failed = [
             title
@@ -2539,5 +2305,10 @@ class EpicGames:
         ]
         if failed:
             raise RuntimeError(f"以下游戏未能确认领取成功: {', '.join(failed)}")
+        region_blocked = [t for t, s in outcomes.items() if s == "region_unavailable"]
+        if region_blocked:
+            raise RegionUnavailableError(f"以下游戏在此账号地区不可领取: {', '.join(region_blocked)}")
 
+        if not outcomes:
+            raise RuntimeError("未能确认领取成功")
         logger.success("🎉 任务完成（已领取或已在库中）")

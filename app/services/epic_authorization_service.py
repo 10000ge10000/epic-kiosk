@@ -91,7 +91,9 @@ class ErrorType(Enum):
     # Cookie 无效 - 需要重新登录
     COOKIE_INVALID = "cookie_invalid"
 
-    # 账号开启了两步验证 - 自动化无法完成邮箱验证码环节，需用户自行关闭
+    DRIVER_CRASH = "driver_crash"
+
+    # 账号开启两步验证时交给用户处理。
     TWO_FACTOR_REQUIRED = "two_factor_required"
 
     # 未知错误 - 需要用户查看日志
@@ -121,7 +123,7 @@ class EpicAuthorization:
 
     async def _save_login_debug(self, reason: str):
         """保存登录失败现场，便于排查 Epic/hCaptcha 页面变化。"""
-        if os.getenv("EPIC_DISABLE_DEBUG_ARTIFACTS") == "1":
+        if os.getenv("EPIC_DISABLE_DEBUG_ARTIFACTS", "1") != "0":
             logger.warning("Disk pressure active; skip login debug artifacts")
             return
         safe_reason = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in reason) or "unknown"
@@ -1029,17 +1031,7 @@ class EpicAuthorization:
             # 所有选择器都失败，记录详细的页面信息便于调试
             # ============================================================
             logger.error("❌ 未能找到 EULA 接受按钮")
-            try:
-                # 截图保存，便于分析
-                screenshot_path = f"/tmp/eula_error_{int(time.time())}.png"
-                await self.page.screenshot(path=screenshot_path)
-                logger.info(f"📸 EULA 页面截图已保存: {screenshot_path}")
-
-                # 打印页面 HTML，便于调试
-                page_content = await self.page.content()
-                logger.debug(f"📄 EULA 页面 HTML (前 2000 字符):\n{page_content[:2000]}")
-            except Exception as e:
-                logger.warning(f"保存调试信息失败: {e}")
+            # 协议页面可能包含身份信息，不保存截图或页面源码。
 
             return (False, ErrorType.EULA_FAILED)
 

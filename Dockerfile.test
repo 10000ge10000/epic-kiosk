@@ -18,16 +18,15 @@ import tomllib
 with open("pyproject.toml", "rb") as handle:
     dependencies = tomllib.load(handle)["project"]["dependencies"]
 subprocess.check_call(
-    [sys.executable, "-m", "pip", "install", "--no-cache-dir", *dependencies, "pytest", "fakeredis"]
+    [sys.executable, "-m", "pip", "install", "--no-cache-dir", *dependencies, "pytest", "fakeredis[lua]"]
 )
 PY
 
 COPY app ./app
 COPY scripts ./scripts
+COPY templates ./templates
 COPY main.py worker.py ./
 COPY tests ./tests
-
-RUN pip install --no-cache-dir --no-deps .
 
 RUN mkdir -p /usr/local/lib/python3.12/site-packages/hcaptcha_challenger/logs
 

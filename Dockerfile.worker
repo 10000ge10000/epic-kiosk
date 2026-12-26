@@ -33,22 +33,18 @@ RUN apt-get update && apt-get install -y \
 
 RUN groupadd --gid 1002 app && useradd --uid 1002 --gid 1002 --create-home app
 
-# 安装 uv
-RUN pip install --no-cache-dir uv
-
-# 先复制依赖清单，业务源码放在浏览器依赖层之后，避免每次改代码都重装浏览器。
-COPY pyproject.toml ./
-
-# 安装 Python 依赖
+# 版本元数据与源码最后复制，发布补丁时复用依赖层。参数中的 > 不能让 shell 当重定向。
+RUN pip install --no-cache-dir uv==0.13.10
 RUN uv pip install --system --no-cache \
-    apscheduler>=3.11.0 \
-    pydantic-settings>=2.8.1 \
+    "apscheduler==3.11.3" \
+    "pydantic-settings==2.16.3" \
     "hcaptcha-challenger[camoufox]==0.19.0" \
     "camoufox[geoip]==0.4.11" \
     "playwright==1.56.0" \
-    cryptography \
-    redis \
-    requests
+    "cryptography==50.0.2" \
+    "redis==8.2.0" \
+    "requests==2.34.2" \
+    "loguru==0.8.0"
 
 # Epic 结账页的 hCaptcha payload/iframe 到达时间不稳定。
 # hcaptcha-challenger 0.19.0 对当前 Epic 新结账 iframe 偏激进：
@@ -269,13 +265,11 @@ if import_count != 1 or text.count(old) != 1:
 target.write_text(text.replace(old, new, 1), encoding="utf-8")
 PY
 
-# 复制业务源码和 worker 脚本
-COPY --chown=1002:1002 app ./app
-# 显式覆盖关键验证码/登录模块，避免增量构建遗漏新目录或旧缓存残留
-COPY --chown=1002:1002 app/settings.py ./app/settings.py
-COPY --chown=1002:1002 app/services/epic_authorization_service.py ./app/services/epic_authorization_service.py
-COPY --chown=1002:1002 app/services/captcha ./app/services/captcha
-COPY --chown=1002:1002 worker.py ./
+# 只包含运行所需的 Python 源码。
+COPY --chown=1002:1002 app/*.py ./app/
+COPY --chown=1002:1002 app/services/*.py ./app/services/
+COPY --chown=1002:1002 app/services/captcha/*.py ./app/services/captcha/
+COPY --chown=1002:1002 worker.py pyproject.toml ./
 
 USER app
 

@@ -98,23 +98,39 @@
   function sendReload() { postControl({type: 'reload'}); }
   function sendFinish() { postControl({type: 'finish'}); }
   function sendCancel() { if (confirm('确定取消这次人工登录会话？')) postControl({type: 'cancel'}); }
+  let ended = false;
+  function endSession() {
+    ended = true;
+    screen.removeAttribute('src');
+    document.querySelectorAll('button,input').forEach(item => { item.disabled = true; });
+  }
   async function refresh() {
     try {
       const response = await fetch('/api/manual_login/status/' + encodeURIComponent(SESSION), {cache: 'no-store'});
+      if (response.status === 404) {
+        statusBox.textContent = '会话已结束或过期。';
+        endSession();
+        return;
+      }
       if (!response.ok) throw new Error('status');
       const data = await response.json();
       statusBox.textContent = data.msg || data.status || '等待中...';
       statusBox.className = 'status ' + (data.status === 'success' || data.status === 'ready' ? 'ready' : (data.status === 'error' || data.status === 'cancelled' || data.status === 'expired' ? 'error' : ''));
+      if (['success','cancelled','expired','error'].includes(data.status)) {
+        endSession();
+        return;
+      }
       const next = '/manual_login/' + encodeURIComponent(SESSION) + '.jpg?t=' + Date.now();
       const preload = new Image();
-      preload.onload = () => { screen.src = next; };
+      preload.onload = () => { if (!ended) screen.src = next; };
       preload.src = next;
     } catch (error) {
       statusBox.textContent = '无法读取远程浏览器状态，请稍后重试';
       statusBox.className = 'status error';
+    } finally {
+      if (!ended) setTimeout(refresh, 1200);
     }
   }
-  setInterval(refresh, 900);
   refresh();
 </script>
 </body>

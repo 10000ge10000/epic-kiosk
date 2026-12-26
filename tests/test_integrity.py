@@ -1,0 +1,192 @@
+"""独立临时库回归测试。不读取宿主机的账号或密钥。"""
+
+import json
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+
+from app import secure_store as db
+
+
+class StoreTests(unittest.TestCase):
+    email = "sample@example.invalid"
+    games = [{"id": "a", "title": "Game A"}, {"id": "b", "title": "Game B"}]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "test.db")
+        db.ensure_schema(self.path)
+        self.cipher = db.CredentialCipher([Fernet.generate_key().decode()])
+        self.value = "本地测试🔐"
+        self.save()
+
+    def task(self):
+        return db.create_task_run(self.path, self.cipher, self.email, "verify", self.value)
+
+    def save(self):
+        run, token = self.task()
+        db.update_task(self.path, run, state="succeeded")
+        db.confirm_pending_account(self.path, run, token)
+
+    def cycle(self):
+        cycle, _ = db.set_active_promotion_cycle(self.path, self.games)
+        [(run, _)] = db.create_cycle_assignments(
+            self.path, cycle, self.games, start_at=1, batch_size=1, batch_interval_seconds=0
+        )
+        return cycle, run
+
+    def query(self, sql, args=()):
+        with db.connect(self.path) as conn:
+            return conn.execute(sql, args).fetchone()
+
+    def test_unicode_secret_comparison(self):
+        for supplied, expected in ((self.value, True), ("另一段测试", False)):
+            self.assertEqual(
+                db.verify_account_password(self.path, self.cipher, self.email, supplied), expected
+            )
+
+    def test_deferred_is_pending(self):
+        run, token = self.task()
+        db.update_task(self.path, run, state="deferred", error_type="network_timeout")
+        self.assertIsNone(db.task_for_token(self.path, run, token)["finished_at"])
+        self.assertFalse(db.task_run_is_terminal(self.path, run))
+        db.update_task(self.path, run, state="running")
+        self.assertIsNone(db.task_for_token(self.path, run, token)["error_type"])
+
+    def test_terminal_results_are_immutable(self):
+        for state in ("succeeded", "failed", "manual_required"):
+            with self.subTest(state=state):
+                run, token = self.task()
+                db.update_task(self.path, run, state=state, status_message="final")
+                self.assertTrue(db.task_run_is_terminal(self.path, run))
+                for next_state in ("scheduled", "queued", "running", "deferred", "failed", None):
+                    db.update_task(self.path, run, state=next_state, status_message="late")
+                result = db.task_for_token(self.path, run, token)
+                self.assertEqual((result["state"], result["status_message"]), (state, "final"))
+                self.assertIsNotNone(result["finished_at"])
+
+    def test_verify_does_not_reuse_stored_credential(self):
+        run, _ = self.task()
+        with db.connect(self.path) as conn:
+            conn.execute("DELETE FROM pending_credentials WHERE run_id=?", (run,))
+        with self.assertRaises(db.CredentialError):
+            db.load_task_context(self.path, self.cipher, run)
+
+    def test_confirmation_is_single_use_under_contention(self):
+        run, token = self.task()
+        db.update_task(self.path, run, state="succeeded")
+        gate = threading.Barrier(8)
+
+        def confirm(_):
+            gate.wait(timeout=10)
+            try:
+                return db.confirm_pending_account(self.path, run, token) == self.email
+            except (PermissionError, KeyError):
+                return False
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(sum(pool.map(confirm, range(8))), 1)
+
+    def test_expired_confirmation_discards_pending_data(self):
+        run, token = self.task()
+        db.update_task(self.path, run, state="succeeded")
+        with db.connect(self.path) as conn:
+            conn.execute("UPDATE pending_credentials SET expires_at='2000-01-01'")
+        with self.assertRaises(PermissionError):
+            db.confirm_pending_account(self.path, run, token)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM pending_credentials")[0], 0)
+
+    def test_interrupted_verification_has_no_pending_credentials(self):
+        run, _ = self.task()
+        db.update_task(self.path, run, state="running")
+        self.assertEqual(db.reconcile_stale_running_tasks(self.path), 1)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM pending_credentials")[0], 0)
+
+    def test_account_removal_revokes_pending_verification(self):
+        run, token = self.task()
+        db.update_task(self.path, run, state="succeeded")
+        queued, _ = self.task()
+        db.delete_account_record(self.path, self.email)
+        with self.assertRaises((PermissionError, KeyError)):
+            db.confirm_pending_account(self.path, run, token)
+        self.assertTrue(db.task_run_is_terminal(self.path, queued))
+        self.assertEqual(self.query("SELECT COUNT(*) FROM pending_credentials")[0], 0)
+        self.assertIsNone(db.get_account(self.path, self.email))
+
+    def test_manual_and_region_failures_are_not_requeued(self):
+        cycle, run = self.cycle()
+        for state, error in [
+            ("manual_required", "unconfirmed"),
+            ("failed", "captcha_manual_required"),
+            ("failed", "region_unavailable"),
+            ("failed", "two_factor_required"),
+        ]:
+            with self.subTest(state=state, error=error):
+                with db.connect(self.path) as conn:
+                    conn.execute(
+                        "UPDATE task_runs SET state=?, error_type=? WHERE run_id=?",
+                        (state, error, run),
+                    )
+                self.assertEqual(
+                    db.retry_uncompleted_cycle_assignments(
+                        self.path, cycle, self.games, 1, min_cooldown_seconds=0
+                    ),
+                    [],
+                )
+
+    def test_other_in_flight_task_blocks_automatic_rescheduling(self):
+        cycle, run = self.cycle()
+        db.update_task(self.path, run, state="failed", error_type="network_timeout")
+        self.task()
+        self.assertEqual(
+            db.retry_uncompleted_cycle_assignments(
+                self.path, cycle, self.games, 1, min_cooldown_seconds=0
+            ),
+            [],
+        )
+
+    def test_cross_run_evidence_requires_same_cycle(self):
+        cycle, run = self.cycle()
+        old, _ = db.create_task_run(self.path, self.cipher, self.email, "claim")
+        db.update_task(self.path, old, state="failed", retry_data={"cycle_id": "old"})
+        db.record_game_result(self.path, old, "Game B", "owned")
+        db.record_game_result(self.path, run, "Game A", "claimed")
+        db.record_game_result(self.path, run, "Game B", "region_unavailable")
+        self.assertFalse(db.mark_cycle_complete_if_ready(self.path, run))
+        self.assertEqual(db.cycle_progress(self.path)["done"], 0)
+        db.update_task(self.path, run, state="failed", error_type="network_timeout")
+        [(new, _)] = db.retry_uncompleted_cycle_assignments(
+            self.path, cycle, self.games, 1, min_cooldown_seconds=0
+        )
+        db.record_game_result(self.path, new, "Game B", "owned")
+        self.assertTrue(db.mark_cycle_complete_if_ready(self.path, new))
+        self.assertTrue(db.mark_cycle_complete_if_ready(self.path, new))
+        self.assertEqual(db.cycle_progress(self.path)["done"], 1)
+
+    def test_no_credit_for_unassigned_completed_rows(self):
+        cycle, run = self.cycle()
+        with db.connect(self.path) as conn:
+            conn.execute("DELETE FROM claim_cycle_assignments")
+            conn.execute(
+                "INSERT INTO claim_cycle_completions VALUES(?,?,?,?,?)",
+                (self.email, cycle, json.dumps(self.games), run, db.utc_now()),
+            )
+        progress = db.cycle_progress(self.path)
+        self.assertLessEqual(progress["done"], progress["total"])
+
+    def test_unrelated_task_does_not_complete_current_cycle(self):
+        self.cycle()
+        run, _ = self.task()
+        for game in self.games:
+            db.record_game_result(self.path, run, game["title"], "claimed")
+        self.assertFalse(db.mark_cycle_complete_if_ready(self.path, run))
+        self.assertEqual(db.cycle_progress(self.path)["done"], 0)
+
+    def test_duplicate_display_titles_are_ambiguous(self):
+        with self.assertRaises(ValueError):
+            db.canonicalize_promotion_games([self.games[0], {"id": "z", "title": "game a"}])

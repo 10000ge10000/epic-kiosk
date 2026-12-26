@@ -5,52 +5,37 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
 
-      - name: 安装依赖
-        # 只装轻量依赖。真正装不进 CI 的是浏览器栈（camoufox / playwright /
-        # hcaptcha-challenger）—— 体积上 GB 且要下载浏览器二进制。
-        # 依赖它们的测试在下一步里显式排除，不靠"跑挂了就当作跳过"的猜测。
-        run: |
-          python -m pip install --upgrade pip
-          pip install pytest fakeredis \
-                      fastapi uvicorn jinja2 python-multipart apscheduler httpx requests redis \
-                      pydantic pydantic-settings cryptography loguru pytz tenacity \
-                      ruff black
+      - name: 安装离线测试依赖
+        run: python -m pip install -r tests/requirements.txt
 
-      - name: 静态检查
-        # 首次接入，先只报告不拦截；等存量问题清理完再去掉 continue-on-error。
-        continue-on-error: true
+      - name: 编译和静态检查
         run: |
-          ruff check .
-          black --check .
+          bash -n install.sh
+          bash -n scripts/predeploy_check.sh
+          bash -n scripts/safe_deploy.sh
+          python -m compileall -q app scripts tests main.py worker.py
+          ruff check --select F821,F811,E9 main.py worker.py app scripts tests
+          python -c "from pathlib import Path; import re; print(re.search(r'{% raw %}(.*?){% endraw %}', Path('templates/index.html').read_text(), re.S)[1])" | node --check
 
       - name: 单元测试
-        # 排除的 5 个文件都直接或间接 import 浏览器栈：
-        #   test_captcha_solver   -> hcaptcha_challenger
-        #   test_checkout_results -> services.epic_games_service -> hcaptcha_challenger
-        #   test_deploy_modes     -> app.deploy -> camoufox
-        #   test_login_captcha    -> services.epic_authorization_service -> app.settings -> hcaptcha_challenger
-        #   test_provider_router  -> app.settings -> hcaptcha_challenger
-        # 它们要在 worker 镜像里跑，方式见 AGENTS.md。
-        run: |
-          python -m pytest tests -q \
-            --ignore=tests/test_captcha_solver.py \
-            --ignore=tests/test_checkout_results.py \
-            --ignore=tests/test_deploy_modes.py \
-            --ignore=tests/test_login_captcha.py \
-            --ignore=tests/test_provider_router.py
         env:
-          DATA_DIR: /tmp/epic-kiosk-ci
-          INTERNAL_API_TOKEN: ci-test-token
-          EPIC_CREDENTIAL_KEYS: 9QKUvZF-uPSzD4suKpprhwUTUyoj5nrR9BgeJeAs5mM=
-          GEMINI_API_KEY: not_used
           ENABLE_APSCHEDULER: "false"
+          ALERT_WEBHOOK_URL: ""
+        run: python -m pytest -q tests

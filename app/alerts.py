@@ -20,7 +20,7 @@ def _hours_until(ends_at: str | None, now: datetime) -> float | None:
         return None
     try:
         return (datetime.fromisoformat(ends_at.replace("Z", "+00:00")) - now).total_seconds() / 3600
-    except ValueError:
+    except (TypeError, ValueError, AttributeError, OverflowError):
         return None
 
 
@@ -28,10 +28,16 @@ def evaluate_conditions(snapshot: dict, now: datetime | None = None) -> dict[str
     now = now or datetime.now(timezone.utc)
     progress = snapshot.get("cycle_progress") or {}
     done, total = int(progress.get("done") or 0), int(progress.get("total") or 0)
-    incomplete = total > 0 and done < total
+    unavailable = int(progress.get("unavailable") or 0)
+    incomplete = total > 0 and done + unavailable < total
     hours_left = _hours_until(progress.get("ends_at"), now)
     heartbeat = snapshot.get("heartbeat_age_seconds")
     success_age = snapshot.get("last_success_age_seconds")
+    # 新周期先给调度和执行留出窗口，完全没有成功记录也能发出停滞告警。
+    cycle_age = progress.get("age_seconds")
+    observed_age = success_age if cycle_age is None else (
+        cycle_age if success_age is None else min(cycle_age, success_age)
+    )
     in_window = incomplete and hours_left is not None and hours_left > 0
     return {
         "proxy_breaker": (bool(snapshot.get("proxy_breaker_open")), "代理池熔断已打开，领取暂停"),
@@ -40,8 +46,8 @@ def evaluate_conditions(snapshot: dict, now: datetime | None = None) -> dict[str
             "worker 心跳停滞",
         ),
         "zero_success": (
-            incomplete and success_age is not None and success_age > ZERO_SUCCESS_SECONDS,
-            f"超过 {ZERO_SUCCESS_SECONDS // 3600} 小时没有成功任务，周期进度 {done}/{total}",
+            incomplete and observed_age is not None and observed_age > ZERO_SUCCESS_SECONDS,
+            f"超过 {ZERO_SUCCESS_SECONDS // 3600} 小时没有确认入库，周期进度 {done}/{total}",
         ),
         "cycle_deadline_24h": (
             in_window and hours_left < 24,
@@ -97,7 +103,7 @@ def run_alert_checks(redis_client, snapshot: dict, now: datetime | None = None, 
         success_text = "无记录" if success_age is None else f"{success_age // 3600} 小时前"
         sender(
             f"每日摘要：周期进度 {progress.get('done', 0)}/{progress.get('total', 0)}，"
-            f"最近成功 {success_text}"
+            f"最近确认入库 {success_text}"
         )
         sent.append("digest")
     return sent

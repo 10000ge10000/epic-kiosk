@@ -17,8 +17,9 @@ from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$")
-TERMINAL_TASK_STATES = {"succeeded", "failed", "deferred", "manual_required"}
-SUCCESSFUL_GAME_STATES = {"claimed", "owned"}
+TERMINAL_TASK_STATES = frozenset({"succeeded", "failed", "manual_required"})
+SUCCESSFUL_GAME_STATES = frozenset({"claimed", "owned"})
+GAME_STATES = SUCCESSFUL_GAME_STATES | {"failed", "deferred", "unconfirmed", "region_unavailable"}
 
 
 def utc_now() -> str:
@@ -243,7 +244,7 @@ def verify_account_password(
     if not row or not row["credential_ciphertext"]:
         return False
     actual = cipher.decrypt(row["credential_ciphertext"])
-    return secrets.compare_digest(actual, password)
+    return secrets.compare_digest(actual.encode("utf-8"), password.encode("utf-8"))
 
 
 def create_task_run(
@@ -319,7 +320,8 @@ def load_task_context(db_path: str, cipher: CredentialCipher, run_id: str) -> Ta
             conn.execute("DELETE FROM pending_credentials WHERE run_id=?", (run_id,))
             conn.commit()
             raise CredentialError("Task credential has expired")
-        ciphertext = row["pending_ciphertext"] or row["account_ciphertext"]
+        # 验证只能使用这次提交的凭据。过期或撤销后，不能回退到旧账号。
+        ciphertext = row["pending_ciphertext"] if row["mode"] == "verify" else row["account_ciphertext"]
         if not ciphertext:
             raise CredentialError("Task credential is unavailable")
         profile_id = row["resolved_profile_id"] or str(uuid.uuid4())
@@ -344,7 +346,9 @@ def update_task(
     status_message: str | None = None,
     hint: str | None = None,
     retry_data: dict[str, object] | None = None,
-) -> None:
+    expected_state: str | None = None,
+) -> bool:
+    """在同一条 SQL 内判断当前状态并写入，迟到的消息不覆盖终态。"""
     fields: list[str] = ["updated_at=?"]
     values: list[object] = [utc_now()]
     for name, value in (
@@ -362,10 +366,9 @@ def update_task(
     if state == "running":
         fields.append("started_at=?")
         values.append(utc_now())
+    if state in {"scheduled", "queued", "running", "deferred"}:
         fields.append("finished_at=NULL")
-    elif state == "queued":
-        fields.append("finished_at=NULL")
-    if state == "succeeded":
+    if state in {"running", "queued", "succeeded"}:
         if error_type is None:
             fields.append("error_type=NULL")
         if hint is None:
@@ -373,18 +376,21 @@ def update_task(
     if state in TERMINAL_TASK_STATES:
         fields.append("finished_at=?")
         values.append(utc_now())
-    values.append(run_id)
+    marks = ",".join("?" for _ in TERMINAL_TASK_STATES)
+    where = f"run_id=? AND state NOT IN ({marks})"
+    values.extend([run_id, *sorted(TERMINAL_TASK_STATES)])
+    if expected_state is not None:
+        where += " AND state=?"
+        values.append(expected_state)
     with connect(db_path) as conn:
-        # succeeded 是最终结果：任务收尾阶段的异常不能再把它改写成失败。
-        if state in {"failed", "manual_required"}:
-            current = conn.execute("SELECT state FROM task_runs WHERE run_id=?", (run_id,)).fetchone()
-            if current and current["state"] == "succeeded":
-                return
-        cursor = conn.execute(f"UPDATE task_runs SET {', '.join(fields)} WHERE run_id=?", values)
+        cursor = conn.execute(f"UPDATE task_runs SET {', '.join(fields)} WHERE {where}", values)
         if cursor.rowcount != 1:
-            raise KeyError("Task does not exist")
+            if not conn.execute("SELECT 1 FROM task_runs WHERE run_id=?", (run_id,)).fetchone():
+                raise KeyError("Task does not exist")
+            return False
         if state in {"failed", "manual_required"}:
             conn.execute("DELETE FROM pending_credentials WHERE run_id=?", (run_id,))
+    return True
 
 
 def task_for_token(db_path: str, run_id: str, token: str) -> sqlite3.Row | None:
@@ -415,18 +421,25 @@ def account_for_token(db_path: str, token: str) -> sqlite3.Row | None:
 
 
 def confirm_pending_account(db_path: str, run_id: str, token: str) -> str:
-    row = task_for_token(db_path, run_id, token)
-    if not row or row["mode"] != "verify" or row["state"] != "succeeded":
-        raise PermissionError("Task cannot be confirmed")
-    profile_id = str(uuid.uuid4())
     with connect(db_path) as conn:
+        # 令牌验证、落库和一次性凭据消费必须串行。并发确认只能成功一次。
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM task_runs WHERE run_id=?", (run_id,)).fetchone()
+        if (
+            not row
+            or row["mode"] != "verify"
+            or row["state"] != "succeeded"
+            or not secrets.compare_digest(row["access_token_hash"], hash_token(token))
+        ):
+            raise PermissionError("Task cannot be confirmed")
         pending = conn.execute(
-            "SELECT * FROM pending_credentials WHERE run_id=?", (run_id,)
+            "SELECT * FROM pending_credentials WHERE run_id=? AND email=?", (run_id, row["email"])
         ).fetchone()
         if not pending:
             raise KeyError("Pending credential does not exist")
         if pending["expires_at"] <= utc_now():
             conn.execute("DELETE FROM pending_credentials WHERE run_id=?", (run_id,))
+            conn.commit()
             raise PermissionError("Pending credential has expired")
         profile_id = pending["profile_id"]
         conn.execute(
@@ -460,7 +473,7 @@ def record_game_result(
     *,
     overwrite: bool = True,
 ) -> None:
-    if status not in {"claimed", "owned", "failed", "deferred", "unconfirmed"}:
+    if status not in GAME_STATES:
         raise ValueError("Unsupported game result")
     conflict_clause = (
         """ON CONFLICT(run_id, game_title) DO UPDATE SET
@@ -493,6 +506,9 @@ def canonicalize_promotion_games(games: list[dict[str, str]]) -> list[dict[str, 
         canonical[normalized_id] = {"id": game_id, "title": title}
     if not canonical:
         raise ValueError("At least one promotion game is required")
+    # 结果表按标题存储。两个不同商品同名时，单条证据不能用作两份。
+    if len({item["title"].casefold() for item in canonical.values()}) != len(canonical):
+        raise ValueError("Promotion titles are ambiguous")
     return [canonical[key] for key in sorted(canonical)]
 
 
@@ -565,6 +581,7 @@ def create_cycle_assignments(
     created: list[tuple[str, int]] = []
     now = utc_now()
     with connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         active = conn.execute(
             "SELECT cycle_id FROM promotion_state WHERE singleton_id=1"
         ).fetchone()
@@ -609,16 +626,17 @@ def create_cycle_assignments(
 
 
 # 账号侧问题：重试不会好转，只会继续消耗账号信誉，等人工处理后再提交。
-NON_RETRIABLE_CYCLE_ERRORS = {
-    "invalid_credentials",
-    "email_not_found",
-    "two_factor_required",
-    "account_locked",
-    "eula_failed",
+MANUAL_ERRORS = frozenset({
+    "captcha_manual_required", "captcha_failed", "captcha_unsolved", "captcha_invalid",
+    "cloudflare_blocked", "session_invalid", "two_factor_required", "purchase_review_required",
+    "account_locked", "eula_failed", "invalid_account", "invalid_credentials", "email_not_found",
+})
+NON_RETRIABLE_CYCLE_ERRORS = MANUAL_ERRORS | {
+    # 该账号所在地区不提供本次游戏。
+    "region_unavailable",
     # 同一确定性失败签名连续出现（页面流程变化等），重试只会重复失败，需人工排查后重排。
     "deterministic_failure",
-    # captcha_manual_required 不在此列：线上它绝大多数是普通点选题解题超时
-    # （challenge_execution_timeout），换一轮即可能通过；由尝试上限和逐级冷却兜底。
+    "duplicate_task",
 }
 # 基础设施与调度原因造成的失败，与账号无关，不计入尝试次数。
 UNCOUNTED_CYCLE_ERRORS = {"proxy_unavailable", "cycle_obsolete", "task_context_unavailable"}
@@ -630,22 +648,40 @@ def cycle_retry_cooldown(attempts: int, base_seconds: int) -> int:
     return base_seconds * (2 ** (max(attempts - 1, 0) // 2))
 
 
-def cycle_progress(db_path: str) -> dict[str, int] | None:
+def cycle_progress(db_path: str, *, details: bool = False) -> dict[str, int] | None:
+    """分母只取当前分配，所有分类互斥。旧周期孤立的完成记录不计入。"""
     with connect(db_path) as conn:
-        active = conn.execute(
-            "SELECT cycle_id FROM promotion_state WHERE singleton_id=1"
+        row = conn.execute(
+            """
+            SELECT COUNT(a.email) AS total, COUNT(c.email) AS done,
+                   COUNT(CASE WHEN c.email IS NULL AND tr.error_type='region_unavailable'
+                              AND tr.state IN ('failed','manual_required') THEN 1 END) AS unavailable,
+                   COUNT(CASE WHEN c.email IS NULL AND tr.state='manual_required'
+                              AND COALESCE(tr.error_type, '')<>'region_unavailable'
+                              THEN 1 END) AS manual,
+                   COUNT(CASE WHEN c.email IS NULL
+                              AND tr.state IN ('scheduled','queued','running','deferred')
+                              THEN 1 END) AS pending,
+                   CAST((julianday('now')-julianday(MIN(a.created_at)))*86400 AS INTEGER) AS age_seconds
+            FROM promotion_state p
+            LEFT JOIN claim_cycle_assignments a ON a.cycle_id=p.cycle_id
+            LEFT JOIN task_runs tr ON tr.run_id=a.run_id
+            LEFT JOIN claim_cycle_completions c ON c.cycle_id=a.cycle_id AND c.email=a.email
+            WHERE p.singleton_id=1
+            GROUP BY p.cycle_id
+            """
         ).fetchone()
-        if not active:
-            return None
-        total = conn.execute(
-            "SELECT COUNT(*) FROM claim_cycle_assignments WHERE cycle_id=?",
-            (active["cycle_id"],),
-        ).fetchone()[0]
-        done = conn.execute(
-            "SELECT COUNT(*) FROM claim_cycle_completions WHERE cycle_id=?",
-            (active["cycle_id"],),
-        ).fetchone()[0]
-    return {"done": int(done), "total": int(total)}
+    if row is None:
+        return None
+    result = {"done": row["done"], "total": row["total"]}
+    if details:
+        for key in ("unavailable", "manual", "pending"):
+            result[key] = row[key]
+        result["failed"] = row["total"] - sum(
+            row[key] for key in ("done", "unavailable", "manual", "pending")
+        )
+        result["age_seconds"] = max(0, row["age_seconds"] or 0)
+    return result
 
 
 def retry_uncompleted_cycle_assignments(
@@ -670,6 +706,7 @@ def retry_uncompleted_cycle_assignments(
         ensure_ascii=True,
     )
     with connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         active = conn.execute(
             "SELECT cycle_id FROM promotion_state WHERE singleton_id=1"
         ).fetchone()
@@ -682,7 +719,8 @@ def retry_uncompleted_cycle_assignments(
                    (
                        SELECT COUNT(*) FROM task_runs past
                        WHERE past.email=a.email
-                         AND json_extract(past.retry_data, '$.cycle_id')=?
+                         AND CASE WHEN json_valid(past.retry_data)
+                                  THEN json_extract(past.retry_data,'$.cycle_id') END=?
                          AND past.state IN ('failed', 'manual_required')
                          AND COALESCE(past.error_type, '') NOT IN ({uncounted})
                    ) AS attempts
@@ -692,7 +730,11 @@ def retry_uncompleted_cycle_assignments(
             JOIN task_runs tr ON tr.run_id=s.run_id
             WHERE a.credential_ciphertext IS NOT NULL
               AND c.email IS NULL
-              AND tr.state IN ('failed', 'manual_required')
+              AND tr.state='failed'
+              AND NOT EXISTS (
+                  SELECT 1 FROM task_runs other WHERE other.email=a.email
+                  AND other.state IN ('scheduled','queued','running','deferred')
+              )
             ORDER BY tr.updated_at ASC, a.email ASC
             """.format(uncounted=",".join("?" for _ in UNCOUNTED_CYCLE_ERRORS)),
             (cycle_id, *sorted(UNCOUNTED_CYCLE_ERRORS), cycle_id, cycle_id),
@@ -710,8 +752,9 @@ def retry_uncompleted_cycle_assignments(
                 dt = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
                 if now_ts - int(dt.timestamp()) >= cooldown:
                     eligible_rows.append(row)
-            except Exception:
-                eligible_rows.append(row)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                # 冷却时间无法判断时保留原记录，避免立即重复运行。
+                continue
 
         for index, row in enumerate(eligible_rows):
             new_run_id = str(uuid.uuid4())
@@ -801,9 +844,10 @@ def cycle_run_dispatch_status(db_path: str, run_id: str) -> tuple[str, str]:
     return row["email"], row["cycle_id"]
 
 
-def reconcile_stale_running_tasks(db_path: str, error_type: str = "worker_interrupted") -> int:
+def reconcile_stale_running_tasks(
+    db_path: str, error_type: str = "worker_interrupted", *, queued_ids: set[str] | None = None
+) -> int:
     """
-    自愈异常中断或服务重启时残留在 running 状态的历史任务，将其置为 failed 状态。
     自愈异常中断或服务重启时残留在 running 状态以及超时滞留的历史任务，将其置为 failed 状态。
     避免 system_stats 幽灵报错以及调度器无法重新接管该账号的问题。
 
@@ -821,17 +865,28 @@ def reconcile_stale_running_tasks(db_path: str, error_type: str = "worker_interr
                 finished_at=?,
                 updated_at=?
             WHERE state='running'
-               OR (state IN ('queued', 'deferred') AND (julianday('now') - julianday(COALESCE(updated_at, created_at))) * 24 > 2)
+               OR (state IN ('queued', 'deferred')
+                   AND (julianday('now') - julianday(COALESCE(updated_at, created_at))) * 24 > 2
+                   AND run_id NOT IN (SELECT value FROM json_each(?)))
             """,
-            (error_type, now, now),
+            (error_type, now, now, json.dumps(sorted(queued_ids or ()))),
         )
-        return cursor.rowcount
+        count = cursor.rowcount
+        if count:
+            conn.execute(
+                '''DELETE FROM pending_credentials WHERE run_id IN (
+                     SELECT run_id FROM task_runs
+                     WHERE state='failed' AND error_type=? AND finished_at=?
+                   )''',
+                (error_type, now),
+            )
+        return count
 
 
 def task_run_is_terminal(db_path: str, run_id: str) -> bool:
     with connect(db_path) as conn:
         row = conn.execute("SELECT state FROM task_runs WHERE run_id=?", (run_id,)).fetchone()
-    return bool(row) and row["state"] in ("failed", "succeeded")
+    return bool(row) and row["state"] in TERMINAL_TASK_STATES
 
 
 def task_cycle_is_active(db_path: str, retry_data: dict[str, object]) -> bool:
@@ -844,28 +899,22 @@ def task_cycle_is_active(db_path: str, retry_data: dict[str, object]) -> bool:
 
 def mark_cycle_complete_if_ready(db_path: str, run_id: str) -> bool:
     with connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         task = conn.execute(
-            "SELECT email, retry_data FROM task_runs WHERE run_id=?", (run_id,)
+            """SELECT t.email, t.retry_data, t.mode, a.cycle_id
+               FROM task_runs t LEFT JOIN claim_cycle_assignments a
+                 ON a.run_id=t.run_id AND a.email=t.email WHERE t.run_id=?""",
+            (run_id,),
         ).fetchone()
         if not task:
             raise KeyError("Task does not exist")
+        if task["mode"] != "claim" or not task["cycle_id"]:
+            return False
         retry_data = json.loads(task["retry_data"] or "{}")
-        cycle_id = str(retry_data.get("cycle_id", "")).strip()
+        cycle_id = task["cycle_id"]
+        if retry_data.get("cycle_id") and retry_data["cycle_id"] != cycle_id:
+            return False
         expected_raw = retry_data.get("expected_games", [])
-        if not cycle_id:
-            assignment = conn.execute(
-                "SELECT cycle_id FROM claim_cycle_assignments WHERE run_id=?", (run_id,)
-            ).fetchone()
-            if assignment:
-                cycle_id = str(assignment["cycle_id"]).strip()
-        if not cycle_id:
-            active_promo = conn.execute(
-                "SELECT cycle_id FROM promotion_state WHERE singleton_id=1"
-            ).fetchone()
-            if active_promo:
-                cycle_id = str(active_promo["cycle_id"]).strip()
-        if not cycle_id:
-            return True
         if not expected_raw:
             state_row = conn.execute(
                 "SELECT games_json FROM promotion_state WHERE singleton_id=1 AND cycle_id=?",
@@ -874,6 +923,8 @@ def mark_cycle_complete_if_ready(db_path: str, run_id: str) -> bool:
             if state_row and state_row["games_json"]:
                 with suppress(Exception):
                     expected_raw = json.loads(state_row["games_json"])
+        if not expected_raw:
+            return False
         expected = canonicalize_promotion_games(expected_raw)
         if promotion_cycle_id(expected) != cycle_id:
             return False
@@ -893,7 +944,9 @@ def mark_cycle_complete_if_ready(db_path: str, run_id: str) -> bool:
             FROM task_runs t
             JOIN task_game_results g ON g.run_id=t.run_id
             WHERE t.email=?
-              AND (t.run_id=? OR json_extract(t.retry_data,'$.cycle_id')=?)
+              AND t.mode='claim'
+              AND (t.run_id=? OR CASE WHEN json_valid(t.retry_data)
+                                     THEN json_extract(t.retry_data,'$.cycle_id') END=?)
             """,
             (task["email"], run_id, cycle_id),
         ):
@@ -927,9 +980,18 @@ def redacted_email(email: str) -> str:
 def delete_account_record(db_path: str, email: str) -> str:
     email = normalize_email(email)
     with connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT profile_id FROM accounts WHERE email=?", (email,)).fetchone()
         if not row:
             raise KeyError("Account does not exist")
+        now = utc_now()
+        conn.execute("DELETE FROM pending_credentials WHERE email=?", (email,))
+        conn.execute(
+            """UPDATE task_runs SET state='failed', error_type='account_removed',
+                      finished_at=?, updated_at=?, status_message='托管已停止', hint=NULL
+               WHERE email=? AND state IN ('queued','scheduled','running','deferred')""",
+            (now, now, email),
+        )
         conn.execute("DELETE FROM accounts WHERE email=?", (email,))
         # logs 与 task_runs 没有指向 accounts 的外键，删号后这两张表里会残留
         # 已删除用户的明文邮箱（线上实测 24 + 21 行）。这里做匿名化而不是删除：
@@ -937,7 +999,9 @@ def delete_account_record(db_path: str, email: str) -> str:
         # 直接删行会让它凭空减少。
         placeholder = redacted_email(email)
         conn.execute("UPDATE logs SET email=? WHERE email=?", (placeholder, email))
-        conn.execute("UPDATE task_runs SET email=? WHERE email=?", (placeholder, email))
+        conn.execute(
+            "UPDATE task_runs SET email=?, access_token_hash='' WHERE email=?", (placeholder, email)
+        )
     return row["profile_id"] or ""
 
 

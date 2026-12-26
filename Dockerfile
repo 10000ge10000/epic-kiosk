@@ -27,11 +27,16 @@ RUN pip install --no-cache-dir \
 
 RUN groupadd --gid 1002 app && useradd --uid 1002 --gid 1002 --create-home app
 
-COPY --chown=1002:1002 . .
+# 不把私有运维脚本、测试数据或工作区中的其他文件复制到公开服务。
+COPY --chown=1002:1002 main.py pyproject.toml ./
+COPY --chown=1002:1002 templates ./templates
+COPY --chown=1002:1002 app/alerts.py app/secure_store.py app/utils.py app/queue_ops.py app/safety.py ./app/
+COPY --chown=1002:1002 scripts/requeue_cycle.py scripts/migrate_secure_storage.py scripts/rollback_secure_storage.py ./scripts/
 
 USER app
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 路径中含任务或人工会话标识，避免写进容器访问日志。
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
 
 # 放在最后，版本号变化不会让前面的层失效缓存。
 ARG GIT_SHA=unknown

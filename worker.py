@@ -8,6 +8,7 @@ import re
 import shutil
 import glob
 import socket
+import sqlite3
 import selectors
 import signal
 import traceback
@@ -18,18 +19,20 @@ from contextlib import suppress
 from pathlib import Path
 
 from app.alerts import send_alert
+from app.queue_ops import DEPLOY_PAUSE, parse_run_id, publish_due, release_owned
+from app.safety import driver_disconnected, redact_message
 from app.secure_store import (
     CredentialCipher,
+    GAME_STATES,
+    MANUAL_ERRORS,
     account_ref,
     connect,
-    cycle_run_dispatch_status,
     load_task_context,
     mark_cycle_complete_if_ready,
     read_secret,
     record_game_result,
     safe_profile_path,
     task_cycle_is_active,
-    task_run_is_terminal,
     update_task,
 )
 
@@ -49,7 +52,6 @@ r = redis.Redis(
 )
 WEB_BASE_URL = "http://web:8000"
 WEB_API_URL = f"{WEB_BASE_URL}/api/report_game"
-NUKE_API_URL = f"{WEB_BASE_URL}/api/nuke_account" # 核弹接口
 INTERNAL_API_TOKEN = read_secret("INTERNAL_API_TOKEN", "INTERNAL_API_TOKEN_FILE")
 DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "kiosk.db"))
@@ -154,7 +156,6 @@ EPIC_TEST_TIMEOUT = 10  # 秒
 # ============================================================
 RETRY_QUEUE = "task_retry_queue"
 SCHEDULED_TASK_QUEUE = "task_scheduled_queue"
-COOKIE_INVALID_MAX_RETRIES = int(os.getenv("COOKIE_INVALID_MAX_RETRIES", "1"))
 WARP_RESTART_COOLDOWN_SECONDS = int(os.getenv("WARP_RESTART_COOLDOWN_SECONDS", "300"))
 TASK_SPACING_SECONDS = int(os.getenv("TASK_SPACING_SECONDS", "10"))
 PID_WARN_THRESHOLD = int(os.getenv("PID_WARN_THRESHOLD", "250"))
@@ -192,15 +193,8 @@ def set_task_feedback(
     error_type: str | None = None,
 ) -> None:
     run_id = task_data["run_id"]
-    if status is not None:
-        r.set(task_redis_key(run_id, "status"), status, ex=TASK_LOCK_SECONDS)
-        ref = account_ref(task_data.get("email"))
-        record_task_log(run_id, f"[acct-{ref}] {status}")
-    if result is not None:
-        r.set(task_redis_key(run_id, "result"), result, ex=TASK_LOCK_SECONDS)
-    if hint is not None:
-        r.set(task_redis_key(run_id, "hint"), hint, ex=TASK_LOCK_SECONDS)
-    update_task(
+    # SQLite 是任务状态的依据。缓存异常不得丢掉终态或把成功改成失败。
+    if not update_task(
         DB_PATH,
         run_id,
         state=state,
@@ -208,38 +202,29 @@ def set_task_feedback(
         status_message=status,
         hint=hint,
         retry_data=task_data.get("retry_data"),
-    )
+    ):
+        return
+    try:
+        if status is not None:
+            r.set(task_redis_key(run_id, "status"), status, ex=TASK_LOCK_SECONDS)
+            record_task_log(run_id, status)
+        if result is not None:
+            r.set(task_redis_key(run_id, "result"), result, ex=TASK_LOCK_SECONDS)
+        if hint is not None:
+            r.set(task_redis_key(run_id, "hint"), hint, ex=TASK_LOCK_SECONDS)
+    except redis.RedisError as exc:
+        print(f"Feedback cache unavailable: type={type(exc).__name__}")
 
 
 def redact_log_line(line: str, email: str = "", password: str = "") -> str:
-    safe = line
-    if email:
-        safe = safe.replace(email, f"acct-{account_ref(email)}")
-    if password:
-        safe = safe.replace(password, "<redacted>")
-    safe = re.sub(
-        r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+",
-        lambda m: f"acct-{account_ref(m.group(0))}",
-        safe,
-    )
-    safe = re.sub(
-        r"(?i)(authorization|api[_-]?key|cookie|token|password|secret)(\s*[:=]\s*)([^\s,;]+)",
-        r"\1\2<redacted>",
-        safe,
-    )
-    safe = re.sub(r"\b[A-Za-z0-9_-]{80,}\b", "<token>", safe)
-    safe = re.sub(r"http://(?:warp|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d+", "http://<proxy>", safe)
-    return safe
+    return redact_message(line, email, password)
 
 
 def record_task_log(run_id: str, line: str) -> None:
     safe = redact_log_line(line)
     try:
         r.rpush(f"task:{run_id}:logs", safe)
-        r.rpush("active_task:logs", safe)
-        r.ltrim("active_task:logs", -100, -1)
         r.ltrim(f"task:{run_id}:logs", -200, -1)
-        r.expire("active_task:logs", 1800)
         r.expire(f"task:{run_id}:logs", 1800)
     except Exception:
         pass
@@ -803,25 +788,6 @@ def restart_warp_for_retry(email: str, reason: str, warp_index: int = 0) -> bool
     """保留兼容桩：双池调度器自动维护连接与故障转移，无需外部重启。"""
     return True
 
-def reset_profile_for_retry(profile_id: str, ref: str) -> int:
-    """删除该账号的本地浏览器 profile，清理失效 Cookie/CSRF 状态。"""
-    removed = 0
-    for base_dir in PATHS_TO_CHECK:
-        profile_path = safe_profile_path(base_dir, profile_id)
-        if not os.path.exists(profile_path):
-            continue
-        if profile_path.is_symlink():
-            print(f"Account {ref}: profile cleanup refused symlink")
-            continue
-        try:
-            shutil.rmtree(profile_path)
-            removed += 1
-            print(f"Account {ref}: invalid profile removed")
-        except Exception as exc:
-            print(f"Account {ref}: profile cleanup failed error={type(exc).__name__}")
-    return removed
-
-
 DETERMINISTIC_FAILURE_THRESHOLD = int(os.getenv("DETERMINISTIC_FAILURE_THRESHOLD", "2"))
 
 
@@ -857,40 +823,6 @@ def register_failure_signature(task_data: dict, signature: str) -> bool:
     return True
 
 
-def schedule_cookie_invalid_retry(task_data: dict) -> bool:
-    email = task_data.get("email", "")
-    ref = account_ref(email)
-    retry_data = task_data.setdefault("retry_data", {})
-    retry_count = int(retry_data.get("cookie_invalid", 0))
-    if retry_count >= COOKIE_INVALID_MAX_RETRIES:
-        set_task_feedback(
-            task_data,
-            status="❌ 登录状态失效，重试后仍失败",
-            result="error_cookie_invalid",
-            hint="本地登录态已清理但 Epic 仍拒绝登录，请稍后重新提交或联系管理员",
-            state="failed",
-            error_type="session_invalid",
-        )
-        print(f"Account {ref}: cookie retry limit reached")
-        return False
-
-    reset_profile_for_retry(task_data["profile_id"], ref)
-    retry_data["cookie_invalid"] = retry_count + 1
-    payload = json.dumps({"run_id": task_data["run_id"]}, ensure_ascii=True)
-    r.rpush("task_queue", payload)
-    r.setex(f"retry_pending:{task_data['run_id']}", TASK_TIMEOUT_SECONDS + 300, "cookie_invalid")
-    set_task_feedback(
-        task_data,
-        status="🧹 登录状态失效，已清理本地 Cookie 并立即重试",
-        result="retry_scheduled",
-        hint="系统已清理该账号本地浏览器 profile，正在重新登录",
-        state="queued",
-        error_type="session_invalid",
-    )
-    print(f"Account {ref}: cookie retry queued attempt={retry_count + 1}")
-    return True
-
-
 def schedule_failure_retry(task_data: dict, error_type: str, warp_index: int | None = None) -> bool:
     """把可恢复失败放入 Redis 延迟队列，并限制重试次数和节奏。"""
     email = task_data.get("email", "")
@@ -902,28 +834,20 @@ def schedule_failure_retry(task_data: dict, error_type: str, warp_index: int | N
     # 重建 2.84GB 的镜像，行为却纹丝不动。这四个变量已一并删除。
     # 如需调整重试策略，直接改这里的元组：(最大重试次数, 延迟秒数, 中文标签)。
     policies = {
-        # Epic 判 token 无效，与账号无关，重试即可能通过。延迟必须短：
-        # retry_delay 期间 retry_pending 存在，主循环 finally 就不删 task_lock，
-        # 用户会看到「该账号有任务正在执行中」而无法重新提交。120s 只锁约 2 分钟。
-        "captcha_invalid": (1, 120, "验证码被 Epic 拒绝"),
-        # 登录表单未变可交互，多为邮箱步骤 hCaptcha 门禁。同样必须短延迟。
         "login_page_timeout": (1, 180, "登录页面未能正常加载"),
-        "captcha_failed": (1, 7200, "验证码失败"),
-        "captcha_unsolved": (1, 7200, "验证码未能识别"),
         "provider_timeout": (2, (900, 3600), "验证码服务暂时不可用"),
         "network_timeout": (2, (600, 1800), "网络连接超时"),
         "driver_crash": (2, (600, 1800), "浏览器驱动断连"),
         "page_timeout": (1, PAGE_TIMEOUT_RETRY_DELAY_SECONDS, "页面导航超时"),
         "task_deadline": (1, 900, "任务软期限已到"),
-        # 结账确认失败（Mechanism C）：
-        # 优化为 3 次退避重试：第 1 次 180s（3分钟），第 2 次 300s（5分钟），第 3 次 600s（10分钟）
-        # 每次重试均自动轮换代理出口（next_retry_warp_index），大幅提高最终捡漏与入库成功率
         "checkout_failed": (3, (180, 300, 600), "结账确认失败"),
-        # Cloudflare 5秒盾拦截（节点风控）：2分钟后换新端口重试
-        "cloudflare_blocked": (2, (120, 600), "Cloudflare 5秒盾拦截"),
         # 出口不可用是基础设施问题，与账号无关：长退避等它恢复，不算账号失败。
         "proxy_unavailable": (8, (300, 600, 900, 1800, 1800, 3600, 3600, 3600), "网络代理不可用"),
     }
+    if error_type in MANUAL_ERRORS:
+        set_task_feedback(task_data, status="已停止，需人工核对",
+                          state="manual_required", error_type=error_type)
+        return False
     if error_type not in policies:
         return False
 
@@ -966,67 +890,76 @@ def schedule_failure_retry(task_data: dict, error_type: str, warp_index: int | N
     return True
 
 
-def move_due_retry_tasks(limit: int = 10) -> int:
-    """把到期的延迟任务移动到主队列。"""
+def _dispatch_due(queue_name: str, expected: str, limit: int) -> int:
     now = int(time.time())
-    due_tasks = r.zrangebyscore(RETRY_QUEUE, 0, now, start=0, num=limit)
     moved = 0
-    for payload in due_tasks:
-        if r.zrem(RETRY_QUEUE, payload):
-            r.rpush("task_queue", payload)
+    for payload in r.zrangebyscore(queue_name, 0, now, start=0, num=limit):
+        try:
+            run_id = parse_run_id(payload)
+        except (TypeError, ValueError):
+            r.zrem(queue_name, payload)
+            print("Dropped malformed scheduled entry")
+            continue
+
+        with connect(DB_PATH) as conn:
+            row = conn.execute(
+                """SELECT t.email, t.state, a.cycle_id, p.cycle_id AS active_cycle
+                   FROM task_runs t
+                   LEFT JOIN claim_cycle_assignments a ON a.run_id=t.run_id AND a.email=t.email
+                   LEFT JOIN promotion_state p ON p.singleton_id=1
+                   WHERE t.run_id=?""",
+                (run_id,),
+            ).fetchone()
+
+        # 在写 SQLite 后、Redis 发布前崩溃时，定时记录还在，允许恢复 queued。
+        if not row or row["state"] not in {expected, "queued"}:
+            r.zrem(queue_name, payload)
+            continue
+        if expected == "scheduled" and (
+            not row["cycle_id"] or row["cycle_id"] != row["active_cycle"]
+        ):
+            update_task(
+                DB_PATH, run_id, state="failed", error_type="cycle_obsolete",
+                status_message="周免周期已变化，旧任务已取消", expected_state=row["state"],
+            )
+            r.zrem(queue_name, payload)
+            release_owned(r, f"task_lock:{account_ref(row['email'])}", run_id)
+            continue
+
+        lock = f"task_lock:{account_ref(row['email'])}"
+        if not r.set(lock, run_id, nx=True, ex=TASK_LOCK_SECONDS) and r.get(lock) != run_id:
+            r.zadd(queue_name, {payload: now + 60}, xx=True)
+            continue
+        if row["state"] != "queued" and not update_task(
+            DB_PATH, run_id, state="queued", expected_state=expected
+        ):
+            continue
+        if publish_due(r, queue_name, payload, now, run_id):
             moved += 1
-            try:
-                task_data = json.loads(payload)
-                run_id = task_data["run_id"]
-                r.delete(f"retry_pending:{run_id}")
-                update_task(DB_PATH, run_id, state="queued")
-                print(f"Delayed retry queued: run_id={run_id}")
-            except Exception:
-                print("🚦 [延迟重试] 任务已重新入队")
+            r.delete(f"retry_pending:{run_id}")
     return moved
+
+
+def move_due_retry_tasks(limit: int = 10) -> int:
+    return _dispatch_due(RETRY_QUEUE, "deferred", limit)
 
 
 def move_due_scheduled_tasks(limit: int = 10) -> int:
-    now = int(time.time())
-    due_tasks = r.zrangebyscore(SCHEDULED_TASK_QUEUE, 0, now, start=0, num=limit)
-    moved = 0
-    for payload in due_tasks:
-        if not r.zrem(SCHEDULED_TASK_QUEUE, payload):
-            continue
-        run_id = ""
-        lock_key = ""
-        try:
-            run_id = str(json.loads(payload)["run_id"])
-            email, _cycle_id = cycle_run_dispatch_status(DB_PATH, run_id)
-            lock_key = f"task_lock:{account_ref(email)}"
-            if not r.set(lock_key, "queued", nx=True, ex=TASK_LOCK_SECONDS):
-                r.zadd(SCHEDULED_TASK_QUEUE, {payload: now + 60})
-                continue
-            update_task(DB_PATH, run_id, state="queued")
-            r.rpush("task_queue", json.dumps({"run_id": run_id}, ensure_ascii=True))
-            moved += 1
-        except RuntimeError:
-            if run_id:
-                with suppress(Exception):
-                    update_task(
-                        DB_PATH,
-                        run_id,
-                        state="failed",
-                        error_type="cycle_obsolete",
-                        status_message="周免周期已变化，旧任务已取消",
-                    )
-        except Exception as exc:
-            if lock_key:
-                r.delete(lock_key)
-            if run_id:
-                with suppress(Exception):
-                    update_task(DB_PATH, run_id, state="scheduled")
-            r.zadd(SCHEDULED_TASK_QUEUE, {payload: now + 60})
-            print(f"Scheduled task dispatch deferred: type={type(exc).__name__}")
-    return moved
+    return _dispatch_due(SCHEDULED_TASK_QUEUE, "scheduled", limit)
 
 
-print("👷 Worker V28 (WARP Retry Guard) 启动！")
+def _pending_run_ids() -> set[str]:
+    runs = set()
+    for payloads in (
+        r.lrange("task_queue", 0, -1),
+        r.zrange(RETRY_QUEUE, 0, -1),
+        r.zrange(SCHEDULED_TASK_QUEUE, 0, -1),
+    ):
+        for payload in payloads:
+            with suppress(ValueError, TypeError):
+                runs.add(parse_run_id(payload))
+    return runs
+
 
 def clean_filename(title):
     return re.sub(r'[\\/*?:"<>|]', "", title).replace(" ", "_").lower()
@@ -1100,10 +1033,10 @@ def report_success(email, game_title, run_id=None):
                 print(f"Game already recorded: account={account_ref(email)} title={game_title}")
                 return True
             else:
-                print(f"⚠️ 入库返回异常: {status} (尝试 {attempt+1}/3)")
+                print(f"入库返回异常 (尝试 {attempt+1}/3)")
 
         except requests.exceptions.RequestException as e:
-            print(f"❌ 入库请求失败: {e} (尝试 {attempt+1}/3)")
+            print(f"入库请求失败: type={type(e).__name__} (尝试 {attempt+1}/3)")
 
         # 重试前等待
         if attempt < 2:
@@ -1117,7 +1050,7 @@ def clean_tmp_runtime_artifacts() -> None:
     """清理单次任务留下的 /tmp 验证码临时切片与 Playwright/Xvfb 孤儿目录，防止撑爆 tmpfs"""
     import glob, shutil
     hcaptcha_dir = Path("/tmp/hcaptcha")
-    if hcaptcha_dir.exists():
+    if hcaptcha_dir.is_dir() and not hcaptcha_dir.is_symlink():
         for item in hcaptcha_dir.iterdir():
             try:
                 if item.is_dir() and not item.is_symlink():
@@ -1142,8 +1075,8 @@ def clean_user_profile(profile_id):
         if profile_path.is_symlink():
             continue
         
-        folders_to_nuke = ["cache2", "startupCache", "thumbnails", "datareporting", "shader-cache", "crashes", "minidumps", "saved-telemetry-pings", "storage/default"]
-        files_to_nuke = ["favicon*", "places.sqlite*", "formhistory.sqlite*", "webappsstore.sqlite*", "content-prefs.sqlite*", "*.log", "SiteSecurityServiceState.txt"]
+        folders_to_nuke = ["cache2", "startupCache", "thumbnails", "datareporting", "shader-cache", "crashes", "minidumps", "saved-telemetry-pings"]
+        files_to_nuke = ["favicon*", "places.sqlite*", "formhistory.sqlite*", "*.log"]
         
         for folder in folders_to_nuke:
             try: shutil.rmtree(os.path.join(profile_path, folder))
@@ -1152,50 +1085,6 @@ def clean_user_profile(profile_id):
             for f in glob.glob(os.path.join(profile_path, pattern)):
                 try: os.remove(f)
                 except Exception: pass  # 单个文件删不掉不影响整体瘦身
-
-def nuke_account_immediately(email: str, profile_id: str) -> None:
-    """
-    等待浏览器退出后，请求 Web 删除账号，并安全清理当前 UUID profile。
-
-    内部 API 调用必须禁用代理，否则会被 WARP 拦截导致 503 错误。
-    """
-    ref = account_ref(email)
-    print(f"Invalid account cleanup requested: account={ref}")
-
-    # 浏览器进程可能仍持有 profile 文件，先给进程退出留出时间。
-    print("Waiting for browser process exit (5s)")
-    time.sleep(5)
-
-    # 显式禁用代理，确保内部服务请求不被 WARP 拦截
-    no_proxy = {"http": None, "https": None}
-    headers = {"Authorization": f"Bearer {INTERNAL_API_TOKEN}"}
-
-    # 已存在账号由 Web 根据数据库保存的 profile_id 删除；响应正文可能含敏感信息，不记录。
-    try:
-        res = requests.post(
-            NUKE_API_URL,
-            json={"email": email},
-            headers=headers,
-            timeout=5,
-            proxies=no_proxy,
-        )
-        print(f"Account {ref}: backend cleanup status={res.status_code}")
-    except requests.RequestException as exc:
-        print(f"Account {ref}: backend cleanup failed error={type(exc).__name__}")
-
-    # 新账号尚未写入 accounts 时 Web 会拒绝删除，只清理本次任务绑定的 UUID profile。
-    for base_dir in PATHS_TO_CHECK:
-        target_dir = safe_profile_path(base_dir, profile_id)
-        if not target_dir.exists():
-            continue
-        if target_dir.is_symlink():
-            print(f"Account {ref}: local cleanup refused symlink")
-            continue
-        try:
-            shutil.rmtree(target_dir)
-            print(f"Account {ref}: local profile removed")
-        except OSError as exc:
-            print(f"Account {ref}: local cleanup failed error={type(exc).__name__}")
 
 def is_verbose_traceback(line):
     """
@@ -1283,113 +1172,105 @@ ERROR_TYPE_MESSAGES = {
     "invalid_credentials": {
         "status": "❌ 密码错误",
         "hint": "请检查密码后重新托管",
-        "nuke": True,  # 需要删除账号
     },
     # 邮箱未注册（多为邮箱填错）
     "email_not_found": {
         "status": "❌ 邮箱未注册 Epic 账号",
         "hint": "Epic 提示这个邮箱没有账号，请核对邮箱拼写后重新托管",
-        "nuke": True,
     },
     # 账号被锁定
     "account_locked": {
         "status": "❌ 账号被锁定",
         "hint": "请登录 Epic 官网解锁账号",
-        "nuke": True,
     },
     # EULA 协议处理失败
     "eula_failed": {
         "status": "⚠️ 需要手动接受协议",
         "hint": "请登录 Epic 官网同意服务条款后重新托管",
-        "nuke": False,  # 不删除账号，保留 Cookie
     },
     # 验证码识别失败
     "captcha_failed": {
         "status": "⚠️ 验证码识别困难",
         "hint": "系统已停止本次高风险验证码会话，请稍后重试或联系管理员人工处理",
-        "nuke": False,
     },
     "provider_timeout": {
         "status": "⚠️ 验证码服务暂时不可用",
         "hint": "系统将切换供应商并延迟重试，无需重复提交",
-        "nuke": False,
     },
     "captcha_unsolved": {
         "status": "⚠️ 验证码未能自动完成",
-        "hint": "系统仅会低频补跑一次，仍失败时需要人工处理",
-        "nuke": False,
+        "hint": "请在 Epic 官方网站自行完成验证",
     },
     # Epic 收到 token 但判定无效，与账号本身无关
     "captcha_invalid": {
         "status": "⚠️ 验证码被 Epic 拒绝",
-        "hint": "Epic 判定本次验证码无效，系统会在约 2 分钟后自动重试一次，无需重复提交",
-        "nuke": False,
+        "hint": "本次验证未获确认，已停止自动重试",
     },
     # 登录表单未按预期变为可交互，多为邮箱步骤的 hCaptcha 门禁
     "login_page_timeout": {
         "status": "⚠️ 登录页面未能正常加载",
         "hint": "Epic 登录页的验证码门禁挡住了提交按钮，与账号密码无关。系统会在约 3 分钟后自动重试一次，无需重复提交",
-        "nuke": False,
     },
     # 验证码需要人工处理
     "captcha_manual_required": {
         "status": "⚠️ 需要人工完成验证码",
-        "hint": "Epic 连续给出系统解不了的验证码（如拖拽连线题），系统已停止自动重试以避免账号风控，请联系管理员人工完成一次登录",
-        "nuke": False,
+        "hint": "请在 Epic 官方网站自行完成验证，系统已停止自动重试",
     },
     # 验证码已通过，但 Epic 结账结果无法可靠确认
     "checkout_failed": {
         "status": "❌ 无法确认游戏已入库",
         "hint": "Epic 结账页面可能已更新，请稍后重试并检查游戏库",
-        "nuke": False,
+    },
+    # 账号所属地区不提供本周游戏：重试无效，直接结束
+    "region_unavailable": {
+        "status": "❌ 本次存在地区不可用的游戏",
+        "hint": "本次部分或全部商品在该地区不可用，已保留其他商品的结果",
+    },
+    "purchase_review_required": {
+        "status": "需要核对商品和价格，已停止操作",
+        "hint": "未能确认免费操作，请在官方商店核对价格和游戏库。",
+    },
+    "session_invalid": {
+        "status": "登录状态失效，已保留托管资料",
+        "hint": "请到官方网站核对登录状态。",
     },
     # 登录超时
     "login_timeout": {
         "status": "⚠️ 登录超时",
         "hint": "网络波动，请稍后重试",
-        "nuke": False,
     },
     # 网络超时
     "network_timeout": {
         "status": "⚠️ 网络连接超时",
         "hint": "Epic 服务可能不可用，请稍后重试",
-        "nuke": False,
     },
     # 浏览器驱动断连，通常是 Playwright/Camoufox 与 Epic 页面或代理状态不稳定
     "driver_crash": {
         "status": "⚠️ 浏览器驱动断连",
         "hint": "系统会稍后自动重试；若频繁出现，请联系管理员查看 Worker 日志",
-        "nuke": False,
     },
     "page_timeout": {
         "status": "⚠️ 页面导航超时",
         "hint": "本次任务已停止重复点击，系统将在稍后低频重试",
-        "nuke": False,
     },
     "cloudflare_blocked": {
         "status": "🛡️ 节点被 Cloudflare 拦截 (5秒盾)",
-        "hint": "出口节点被 Epic/Cloudflare 临时拦截，系统已自动顺延切换至全新节点重试",
-        "nuke": False,
+        "hint": "站点限制了当前请求，已停止自动重试",
     },
     # 账号开启了两步验证
     "two_factor_required": {
         "status": "❌ 该账号开启了两步验证",
-        "hint": "自动化无法完成邮箱验证码环节。请在 Epic 账户设置 → 密码与安全中关闭两步验证后重新托管",
-        # 不设 nuke：两步验证是用户可以自行关闭的，不该因此删掉账号。
-        # 该类型也不在任何重试策略集合里，所以会直接终止，不会每个周期都撞一次。
-        "nuke": False,
+        "hint": "请保留两步验证，前往 Epic 官方网站自行完成验证",
     },
     # Cookie 无效（下次执行时会自动重新登录，无需删除）
     "cookie_invalid": {
         "status": "⚠️ 登录已过期，请重新提交任务",
-        "hint": "系统会自动用存储的密码重新登录",
-        "nuke": False,  # 不删除账号，下次执行会自动重新登录
+        "hint": "请在 Epic 官方网站核对登录状态",
     },
     # 未知错误
     "unknown": {
         "status": "❌ 未知错误",
         "hint": "请联系管理员查看日志",
-        "nuke": False,
     },
     # ===== 游戏收集相关错误 =====
     # 所有游戏已在库中（这是成功状态）
@@ -1401,7 +1282,6 @@ ERROR_TYPE_MESSAGES = {
     "unknown_error": {
         "status": "❌ 游戏领取失败",
         "hint": "请稍后重试或联系管理员",
-        "nuke": False,
     },
 }
 
@@ -1431,9 +1311,13 @@ def parse_game_result_line(line: str) -> tuple[str, str] | None:
         return None
     payload = line.split("GAME_RESULT:", 1)[1].strip()
     game_result = json.loads(payload)
-    title = str(game_result["title"]).strip()
-    status = str(game_result["status"]).strip()
-    if not title or status not in {"claimed", "owned", "failed", "deferred", "unconfirmed"}:
+    if not isinstance(game_result, dict):
+        raise ValueError("invalid game result payload")
+    title, status = game_result.get("title"), game_result.get("status")
+    if not isinstance(title, str) or not isinstance(status, str):
+        raise ValueError("invalid game result types")
+    title, status = title.strip(), status.strip()
+    if not title or len(title) > 512 or not title.isprintable() or status not in GAME_STATES:
         raise ValueError("invalid game result payload")
     return title, status
 
@@ -1689,11 +1573,10 @@ def run_task(task_data):
     }
     with suppress(Exception):
         r.set("active_task:info", json.dumps(task_info, ensure_ascii=False), ex=TASK_LOCK_SECONDS)
-        r.delete("active_task:logs")
-        start_line = f"[acct-{ref}] 🚀 任务启动 (模式: {'账号验证' if mode == 'verify' else '周免领取'})"
+        start_line = f"🚀 任务启动 (模式: {'账号验证' if mode == 'verify' else '周免领取'})"
         record_task_log(run_id, start_line)
 
-    set_task_feedback(task_data, status="🚀 初始化环境...", state="running")
+    set_task_feedback(task_data, status="🚀 初始化环境...")
 
     # ============================================================
     # 🌐 代理检测与毫秒级快速顺延选优 (WARP 主池优先 -> 机场备用池降级)
@@ -1736,11 +1619,8 @@ def run_task(task_data):
     is_login_success = False
     has_critical_error = False
     is_fatal_failure = False
-    is_already_owned = False
-    collection_completed = False
     game_results: dict[str, str] = {}
     failure_signatures: list[str] = []
-    discovered_games: list[str] = []
 
     # 🔥 新增：记录最终的错误类型
     final_error_type = None
@@ -1757,6 +1637,9 @@ def run_task(task_data):
             line = line.strip()
             if not line: continue
 
+            # 原始驱动异常可能出现在堆栈中，后续泛化错误不能覆盖它。
+            if not is_fatal_failure and driver_disconnected(line):
+                final_error_type = "driver_crash"
             # 过滤掉冗长的堆栈跟踪
             if is_verbose_traceback(line):
                 continue
@@ -1770,74 +1653,35 @@ def run_task(task_data):
             safe_line = redact_log_line(line, email, password)
             log_entry = f"[acct-{ref}] {safe_line}"
             print(log_entry)
-            record_task_log(run_id, log_entry)
-
-            # ============================================================
-            # 🔥 新增：解析错误类型（格式: ❌ ERROR_TYPE:xxx）
-            # ============================================================
-            if "ERROR_TYPE:" in line:
-                match = re.search(r"ERROR_TYPE:(\w+)", line)
-                if match:
-                    error_type = match.group(1)
-                    final_error_type = error_type
-                    print(f"🔍 检测到错误类型: {error_type}")
-
-                    # 根据错误类型设置状态
-                    if error_type in ERROR_TYPE_MESSAGES:
-                        error_info = ERROR_TYPE_MESSAGES[error_type]
-                        set_task_feedback(
-                            task_data,
-                            status=error_info["status"],
-                            result=f"error_{error_type}",
-                            hint=error_info.get("hint"),
-                            error_type=error_type,
-                        )
-
-                        # 如果需要删除账号
-                        if error_info.get("nuke"):
-                            is_fatal_failure = True
-
-                    continue
-
-            # 解析最终错误类型（格式: ❌ FINAL_ERROR:xxx）
-            if "FINAL_ERROR:" in line:
-                match = re.search(r"FINAL_ERROR:(\w+)", line)
-                if match:
-                    final_error_type = match.group(1)
-                    print(f"🔍 最终错误类型: {final_error_type}")
+            # 只把面向用户的状态消息写入任务日志，不回传子进程调试输出。
+            if "GAME_RESULT:" in line:
+                try:
+                    title, status = parse_game_result_line(line)
+                    if mode != "claim":
+                        raise ValueError("unexpected result in verification mode")
+                    game_results[title] = status
+                    record_game_result(DB_PATH, run_id, title, status)
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    final_error_type = "unconfirmed"
+                    has_critical_error = True
                 continue
-
-            # ============================================================
-            # 🔥 新增：解析游戏收集错误（格式: ❌ GAME_ERROR:xxx）
-            # ============================================================
-            if "GAME_ERROR:" in line:
-                match = re.search(r"GAME_ERROR:(\w+)", line)
-                if match:
-                    game_error = match.group(1)
-                    if game_error == "unknown_error" and final_error_type in {
-                        "driver_crash",
-                        "page_timeout",
-                    }:
-                        game_error = final_error_type
-                    final_error_type = game_error
-                    print(f"🎮 检测到游戏收集错误: {game_error}")
-
-                    # 根据错误类型设置状态
-                    if game_error in ERROR_TYPE_MESSAGES:
-                        error_info = ERROR_TYPE_MESSAGES[game_error]
-                        set_task_feedback(
-                            task_data,
-                            status=error_info["status"],
-                            result=f"game_error_{game_error}",
-                            hint=error_info.get("hint"),
-                            error_type=game_error,
-                        )
-
-                        # 如果需要删除账号
-                        if error_info.get("nuke"):
-                            is_fatal_failure = True
-
-                    continue
+            if line.endswith("VERIFY_RESULT:verified"):
+                is_login_success = mode == "verify"
+                continue
+            match = re.search(r"(?:ERROR_TYPE|FINAL_ERROR|GAME_ERROR):([a-z_]+)\s*$", line)
+            if match:
+                error_type = match.group(1)
+                if error_type == "cookie_invalid":
+                    error_type = "session_invalid"
+                if error_type in MANUAL_ERRORS:
+                    is_fatal_failure = True
+                    final_error_type = error_type
+                elif not is_fatal_failure and not (
+                    final_error_type in {"driver_crash", "page_timeout"}
+                    and error_type in {"unknown", "unknown_error", "network_timeout"}
+                ):
+                    final_error_type = error_type
+                continue
 
             if "FAILURE_SIGNATURE:" in line:
                 match = re.search(r"FAILURE_SIGNATURE:([\w:.-]+)", line)
@@ -1845,48 +1689,23 @@ def run_task(task_data):
                     failure_signatures.append(match.group(1))
                     print(f"🔍 失败签名: {match.group(1)}")
 
-            if "GAME_RESULT:" in line:
-                try:
-                    title, status = parse_game_result_line(line)
-                    game_results[title] = status
-                    record_game_result(DB_PATH, run_id, title, status)
-                    print(f"🎮 游戏结果: {title} -> {status}")
-                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-                    print(f"⚠️ 无法解析游戏结果: {exc}")
-                continue
-
-            # 🛑 致命错误 A: 无法获取 Cookie
+            # 旧版文本可能来自网络错误，绝不能据此销毁账号或登录资料。
             if "context cookies is not available" in line:
-                set_task_feedback(
-                    task_data,
-                    status="❌ 登录失败：无效账号",
-                    result="fail",
-                    state="failed",
-                    error_type="invalid_account",
-                )
+                final_error_type = "session_invalid"
                 is_fatal_failure = True
                 terminate_process_group(process)
-                nuke_account_immediately(email, profile_id)
-                return
-
-            # 🛑 致命错误 B: 密码错误（兼容旧日志格式）
+                break
             if "invalid_account_credentials" in line or "账号或密码错误" in line:
-                set_task_feedback(
-                    task_data,
-                    status="❌ 密码错误",
-                    result="fail",
-                    state="failed",
-                    error_type="invalid_credentials",
-                )
+                final_error_type = "invalid_credentials"
+                is_fatal_failure = True
                 terminate_process_group(process)
-                nuke_account_immediately(email, profile_id)
-                return
+                break
 
             if "Could not find Place Order button" in line:
                 set_task_feedback(task_data, status="⚠️ 找不到下单按钮")
                 has_critical_error = True
 
-            if "Page.goto: Timeout" in line or re.search(r"Page\.goto: Timeout \d+ms exceeded", line):
+            if "Page.goto: Timeout" in line and not is_fatal_failure and final_error_type != "driver_crash":
                 final_error_type = "page_timeout"
                 _metric_inc("page_goto_timeout_total")
                 set_task_feedback(task_data, status="⚠️ 页面导航超时，稍后低频重试")
@@ -1895,58 +1714,14 @@ def run_task(task_data):
                 set_task_feedback(task_data, status="⚠️ 操作超时，重试中...")
                 has_critical_error = True
 
-            if (
-                "Connection closed while reading from the driver" in line
-                or "playwright/driver" in line
-                or "target page, context or browser has been closed" in line.lower()
-                or "targetclosederror" in line.lower()
-            ):
-                final_error_type = "driver_crash"
-                set_task_feedback(task_data, status="⚠️ 浏览器驱动断连，准备延迟重试")
-
-            # 验证码超时
-            if "captcha response timeout" in line.lower() or "验证码响应超时" in line:
-                set_task_feedback(task_data, status="⚠️ 验证码超时，重试中...")
-
-            # 验证码成功
-            if "Challenge success" in line or "验证码通过" in line:
-                set_task_feedback(task_data, status="✅ 验证码通过")
-
-            if "Already in the library" in line or "游戏已在库中" in line:
-                is_already_owned = True
-                has_critical_error = False  # 游戏已在库中，清除错误标记
-                set_task_feedback(task_data, status="ℹ️ 游戏已在库中")
-
-            # 游戏领取成功，清除错误标记
-            if "任务完成" in line or "领取成功" in line:
-                has_critical_error = False
-                collection_completed = True
-
-            if "所有周免游戏已在库中" in line:
-                is_already_owned = True
-                collection_completed = True
-
-            # 登录成功识别（匹配多种日志格式）
-            if "Authentication completed" in line or "already logged in" in line or "Epic Games 已登录" in line or "✅ 登录成功" in line:
-                set_task_feedback(task_data, status="✅ 登录成功")
-                is_login_success = True
-
-            if '"title":' in line:
-                try:
-                    match = re.search(r'"title":\s*"([^"]+)"', line)
-                    if match:
-                        game_name = match.group(1)
-                        set_task_feedback(task_data, status=f"🎁 发现: {game_name}")
-                        if game_name not in discovered_games:
-                            discovered_games.append(game_name)
-                        scrape_and_download_image(game_name)
-                except Exception as exc:
-                    print(f"⚠️ 解析游戏标题失败: {exc}")
+            if final_error_type == "driver_crash":
+                set_task_feedback(task_data, status="浏览器驱动断连")
 
         return_code = process.wait(timeout=10)
 
         # 正常结束，执行常规瘦身
-        clean_user_profile(profile_id)
+        if not is_fatal_failure:
+            clean_user_profile(profile_id)
 
         # 先把本轮已经领到的游戏入库，再判断是否要早退重试。
         # 此前下面三个早退分支都排在 report_success 之前就 return，于是走重试路径时
@@ -1960,31 +1735,33 @@ def run_task(task_data):
             if not report_success(email, game_title, run_id):
                 report_failures.append(game_title)
 
-        if failure_signatures and not successful_games and not is_fatal_failure:
+        if final_error_type in MANUAL_ERRORS or is_fatal_failure:
+            info = ERROR_TYPE_MESSAGES.get(final_error_type, ERROR_TYPE_MESSAGES["unknown"])
+            set_task_feedback(
+                task_data, status=info["status"], hint=info.get("hint"),
+                result="manual_required", state="manual_required", error_type=final_error_type,
+            )
+            return
+
+        if "region_unavailable" in game_results.values() and not failed_games and not report_failures:
+            # 保留其他已入库的结果，不把部分地区受限误报为整轮成功。
+            final_error_type = "region_unavailable"
+        if final_error_type == "region_unavailable" and not report_failures:
+            info = ERROR_TYPE_MESSAGES[final_error_type]
+            set_task_feedback(
+                task_data, status=info["status"], hint=info["hint"],
+                result="fail", state="failed", error_type=final_error_type,
+            )
+            return
+        if failure_signatures and not successful_games:
             if register_failure_signature(task_data, failure_signatures[-1]):
                 return
-
-        if final_error_type == "cookie_invalid" and not is_fatal_failure:
-            schedule_cookie_invalid_retry(task_data)
-            return
 
         if final_error_type in {"network_timeout", "driver_crash"} and not is_fatal_failure:
             schedule_failure_retry(task_data, final_error_type, warp_index)
             return
 
-        # captcha_invalid / login_page_timeout 同属"与账号无关、重试即可能通过"，
-        # 一并走延迟重试。注意：只往 policies 加条目是不够的 —— 必须同时出现在
-        # 这里的调度集合里，否则 schedule_failure_retry 根本不会被调用。
-        if final_error_type in {
-            "provider_timeout",
-            "captcha_failed",
-            "captcha_unsolved",
-            "captcha_invalid",
-            "login_page_timeout",
-            "cloudflare_blocked",
-        } and not is_fatal_failure:
-            if final_error_type == "cloudflare_blocked":
-                block_current_exit_ip(warp_index)
+        if final_error_type in {"provider_timeout", "login_page_timeout"}:
             schedule_failure_retry(task_data, final_error_type, warp_index)
             return
 
@@ -1992,30 +1769,30 @@ def run_task(task_data):
             schedule_failure_retry(task_data, "page_timeout", warp_index)
             return
 
-        if return_code != 0 and not final_error_type:
+        if return_code != 0 and final_error_type in {None, "success", "all_owned"}:
             final_error_type = "unknown"
 
-        # 全部失败（无成功游戏）：Mechanism C 非确定性，值得低频补跑一次。
-        # 此前这类账号 final_error_type=checkout_failed，但下面的调度集合
-        # 不含它，于是直接落 manual_required，游戏永久丢失。这里补上覆盖。
-        # schedule_failure_retry 对 checkout_failed 的策略是 (1, 1800)，最多一次，
-        # 不会无限重试放大 WARP 负载。
-        # 这里不拉黑出口：结账失败可能是账号侧原因（如 unconfirmed），不算 IP 级证据。
+        if report_failures:
+            set_task_feedback(
+                task_data, status="游戏结果已保存，入库记录需要核对", result="manual_required",
+                state="manual_required", error_type="report_failed",
+            )
+            return
+
         if not successful_games and failed_games and not is_fatal_failure:
             retry_task = dict(task_data)
             retry_task["retry_data"] = dict(task_data.get("retry_data", {}))
             retry_task["retry_data"]["target_games"] = failed_games
-            if schedule_failure_retry(retry_task, "checkout_failed", warp_index):
-                return
+            schedule_failure_retry(retry_task, "checkout_failed", warp_index)
+            return
 
         if successful_games:
-            if failed_games or report_failures or (
+            if failed_games or (
                 final_error_type and final_error_type not in {"success", "all_owned"}
             ):
-                failure_parts = failed_games + report_failures
-                failure_detail = ", ".join(failure_parts) or final_error_type
+                failure_detail = ", ".join(failed_games) or final_error_type
                 partial_retry_count = int(task_data.setdefault("retry_data", {}).get("partial", 0))
-                if failed_games and not report_failures and partial_retry_count < 1:
+                if failed_games and partial_retry_count < 1:
                     retry_task = dict(task_data)
                     retry_task["retry_data"] = dict(task_data["retry_data"])
                     retry_task["retry_data"]["partial"] = partial_retry_count + 1
@@ -2036,25 +1813,7 @@ def run_task(task_data):
                     result="error_unknown_error",
                     hint=f"失败详情: {failure_detail}",
                     state="failed",
-                    error_type=final_error_type or "checkout_failed",
-                )
-            elif failed_games:
-                deferred_only = all(
-                    game_results.get(title) == "deferred" for title in failed_games
-                )
-                if deferred_only:
-                    retry_task = dict(task_data)
-                    retry_task["retry_data"] = dict(task_data.get("retry_data", {}))
-                    retry_task["retry_data"]["target_games"] = failed_games
-                    if schedule_failure_retry(retry_task, "task_deadline", warp_index):
-                        return
-                set_task_feedback(
-                    task_data,
-                    status="⚠️ 领取结果无法确认",
-                    result="unconfirmed",
-                    hint="未确认的游戏已保留明细，请稍后人工复核",
-                    state="manual_required",
-                    error_type="unconfirmed",
+                    error_type="checkout_failed" if failed_games else final_error_type,
                 )
             elif not mark_cycle_complete_if_ready(DB_PATH, run_id):
                 set_task_feedback(
@@ -2093,40 +1852,8 @@ def run_task(task_data):
             )
             return
 
-        # Backward-compatible fallback for older deploy output.
-        if collection_completed and discovered_games and not has_critical_error:
-            for game_title in discovered_games:
-                report_success(email, game_title, run_id)
-            if not mark_cycle_complete_if_ready(DB_PATH, run_id):
-                set_task_feedback(
-                    task_data,
-                    status="⚠️ 本周期游戏尚未全部确认",
-                    result="unconfirmed",
-                    state="manual_required",
-                    error_type="cycle_incomplete",
-                )
-                return
-            set_task_feedback(task_data, status="🎉 领取成功！", result="success_new", state="succeeded")
-            return
-
-        if is_already_owned and not has_critical_error:
-            if not mark_cycle_complete_if_ready(DB_PATH, run_id):
-                set_task_feedback(
-                    task_data,
-                    status="⚠️ 本周期游戏尚未全部确认",
-                    result="unconfirmed",
-                    state="manual_required",
-                    error_type="cycle_incomplete",
-                )
-                return
-            set_task_feedback(
-                task_data,
-                status="✅ 任务完成（已在库中）",
-                result="success_owned",
-                state="succeeded",
-            )
-            return
-
+        # 普通日志中的“成功”或标题不能作为入库证据。
+        # 仅凭结构化事件确认任务，旧子进程缺失事件时要求人工核对。
         if mode == 'verify':
             if is_login_success and not is_fatal_failure and not has_critical_error:
                 set_task_feedback(
@@ -2146,15 +1873,19 @@ def run_task(task_data):
         else:
             set_task_feedback(
                 task_data,
-                status="❌ 未能确认领取结果",
-                result="fail",
-                state="failed",
+                status="未能确认领取结果，请核对游戏库",
+                result="manual_required",
+                state="manual_required",
                 error_type=final_error_type or "unconfirmed",
             )
 
     except subprocess.TimeoutExpired:
         print(f"Task hard timeout: run_id={run_id} limit={TASK_TIMEOUT_SECONDS}s")
-        schedule_failure_retry(task_data, "task_deadline", warp_index)
+        if is_fatal_failure or final_error_type in MANUAL_ERRORS:
+            set_task_feedback(task_data, status="已停止，需人工核对", state="manual_required",
+                              error_type=final_error_type)
+        else:
+            schedule_failure_retry(task_data, "task_deadline", warp_index)
     except Exception as e:
         print(f"Task error: run_id={run_id} type={type(e).__name__}")
         traceback.print_exc()
@@ -2187,7 +1918,7 @@ def run_task(task_data):
         )
         with suppress(Exception):
             r.delete("active_task:info")
-            fin_line = f"[acct-{ref}] 🏁 任务执行完成"
+            fin_line = "本次执行已结束"
             record_task_log(run_id, fin_line)
 
             task_status = r.get(task_redis_key(run_id, "status")) or "completed"
@@ -2201,12 +1932,60 @@ def run_task(task_data):
             }
             r.set("last_task:info", json.dumps(last_task, ensure_ascii=False), ex=86400)
 
+def _consume_task(payload: str, cipher: CredentialCipher) -> None:
+    try:
+        run_id = parse_run_id(payload)
+    except (ValueError, TypeError):
+        print("Dropped malformed queue entry")
+        return
+    owner_key = None
+    started = False
+    try:
+        # 先抢占数据库中的 queued 行，再解密。重复消息、手动终态及过期消息都停在此处。
+        if not update_task(DB_PATH, run_id, state="running", expected_state="queued"):
+            return
+        started = True
+        with connect(DB_PATH) as conn:
+            row = conn.execute("SELECT email FROM task_runs WHERE run_id=?", (run_id,)).fetchone()
+        owner_key = f"task_lock:{account_ref(row['email'])}"
+        if not r.set(owner_key, run_id, nx=True, ex=TASK_LOCK_SECONDS) and r.get(owner_key) != run_id:
+            update_task(DB_PATH, run_id, state="failed", error_type="duplicate_task")
+            return
+        r.expire(owner_key, TASK_LOCK_SECONDS)
+        r.delete(f"retry_pending:{run_id}")
+        context = load_task_context(DB_PATH, cipher, run_id)
+        if not task_cycle_is_active(DB_PATH, context.retry_data):
+            update_task(DB_PATH, run_id, state="failed", error_type="cycle_obsolete",
+                        status_message="周免周期已变化，旧任务已取消")
+            return
+        _mark_main_loop_alive(time.monotonic())
+        try:
+            run_task(vars(context).copy())
+        finally:
+            _mark_main_loop_alive(None)
+    except Exception as exc:
+        print(f"Task dispatch failed: type={type(exc).__name__}")
+        if started:
+            with suppress(sqlite3.Error, KeyError):
+                update_task(DB_PATH, run_id, state="failed", error_type="task_context_unavailable",
+                            status_message="任务上下文不可用", expected_state="running")
+        elif isinstance(exc, sqlite3.OperationalError):
+            # 未占用任务，数据库短暂忙时保留原消息。
+            with suppress(redis.RedisError):
+                r.rpush("task_queue", json.dumps({"run_id": run_id}))
+    finally:
+        if owner_key:
+            with suppress(redis.RedisError):
+                if not r.exists(f"retry_pending:{run_id}"):
+                    release_owned(r, owner_key, run_id)
+
+
 def main_loop():
     log_worker_boot_info()
     print(f"Worker version: git_sha={os.getenv('GIT_SHA', 'unknown')} build_time={os.getenv('BUILD_TIME', 'unknown')}")
     with suppress(Exception):
         from app.secure_store import reconcile_stale_running_tasks
-        reconciled = reconcile_stale_running_tasks(DB_PATH)
+        reconciled = reconcile_stale_running_tasks(DB_PATH, queued_ids=_pending_run_ids())
         if reconciled > 0:
             print(f"🧹 启动自愈：已将 {reconciled} 个异常中断的历史 running 任务标记为 failed")
     cipher = CredentialCipher.from_environment()
@@ -2215,15 +1994,17 @@ def main_loop():
         _mark_main_loop_alive()
         if _sigchld_seen:
             reap_child_processes()
-        move_due_scheduled_tasks()
-        move_due_retry_tasks()
-        if proxy_breaker_open():
-            # 只暂停取任务；到期队列照常搬运，排队的任务等熔断关闭后再跑。
-            time.sleep(PROXY_BREAKER_POLL_SECONDS)
-            continue
         try:
+            if r.exists(DEPLOY_PAUSE):
+                time.sleep(PROXY_BREAKER_POLL_SECONDS)
+                continue
+            move_due_scheduled_tasks()
+            move_due_retry_tasks()
+            if proxy_breaker_open():
+                time.sleep(PROXY_BREAKER_POLL_SECONDS)
+                continue
             task = r.blpop("task_queue", timeout=10)
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as exc:
+        except (redis.RedisError, sqlite3.OperationalError) as exc:
             # Redis 短暂不可读时保活 worker，不让 supervisor 反复重启浏览器容器。
             # 关闭连接池后下一轮会自动建立新连接；不丢队列数据。
             print(f"Redis queue poll transient failure: {type(exc).__name__}")
@@ -2232,72 +2013,7 @@ def main_loop():
             time.sleep(1)
             continue
         if task:
-            _, data_json = task
-            task_data = None
-            run_id = None
-            try:
-                payload = json.loads(data_json)
-                run_id = payload["run_id"]
-                context = load_task_context(DB_PATH, cipher, run_id)
-                task_data = {
-                    "run_id": context.run_id,
-                    "email": context.email,
-                    "password": context.password,
-                    "profile_id": context.profile_id,
-                    "mode": context.mode,
-                    "attempt": context.attempt,
-                    "retry_data": context.retry_data,
-                }
-                if not task_cycle_is_active(DB_PATH, context.retry_data):
-                    update_task(
-                        DB_PATH,
-                        run_id,
-                        state="failed",
-                        error_type="cycle_obsolete",
-                        status_message="周免周期已变化，旧任务已取消",
-                    )
-                    r.delete(f"task_lock:{context.account_ref}")
-                    task_data = None
-                    continue
-                if task_run_is_terminal(DB_PATH, run_id):
-                    # 终态任务不会被合法地重新入队；残留条目（如重启修复后仍留在队列里的）
-                    # 直接丢弃，避免同一账号被重复执行、终态被覆盖。
-                    print(f"Skip terminal task from queue: run_id={run_id}")
-                    task_data = None
-                    continue
-                # retry_pending 的语义统一为「重试已排期但尚未开始执行」。
-                # 此前只有 move_due_retry_tasks 会删它，而 schedule_cookie_invalid_retry
-                # 是直接 rpush 到 task_queue、不经过延迟队列的，于是该键永远留着，
-                # 下面 finally 里的判定就永远不删 task_lock —— 账号被锁死 TASK_LOCK_SECONDS。
-                r.delete(f"retry_pending:{run_id}")
-                r.setex(f"task_lock:{context.account_ref}", TASK_LOCK_SECONDS, "running")
-                _mark_main_loop_alive(time.monotonic())
-                try:
-                    run_task(task_data)
-                finally:
-                    _mark_main_loop_alive(None)
-            except Exception as exc:
-                print(f"Task context load failed: type={type(exc).__name__}")
-                if run_id:
-                    with suppress(Exception):
-                        update_task(
-                            DB_PATH,
-                            run_id,
-                            state="failed",
-                            error_type="task_context_unavailable",
-                            status_message="任务上下文不可用",
-                        )
-                    with suppress(Exception), connect(DB_PATH) as conn:
-                        row = conn.execute(
-                            "SELECT email FROM task_runs WHERE run_id=?", (run_id,)
-                        ).fetchone()
-                        if row:
-                            r.delete(f"task_lock:{account_ref(row['email'])}")
-            finally:
-                if task_data:
-                    run_id = task_data["run_id"]
-                    if not r.exists(f"retry_pending:{run_id}"):
-                        r.delete(f"task_lock:{account_ref(task_data['email'])}")
+            _consume_task(task[1], cipher)
             if TASK_SPACING_SECONDS > 0:
                 time.sleep(TASK_SPACING_SECONDS)
             reap_child_processes()

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -38,17 +39,17 @@ def key(name: str) -> str:
     return f"manual_login:{name}:{SESSION_ID}"
 
 
-def set_status(status: str, msg: str, **extra) -> None:
+def set_status(status: str, msg: str) -> None:
     payload = {
         "status": status,
         "msg": msg,
-        "email": EMAIL,
-        "session_id": SESSION_ID,
         "updated_at": int(time.time()),
-        **extra,
     }
     r.setex(key("status"), SESSION_TTL_SECONDS, json.dumps(payload, ensure_ascii=False))
-    r.setex(f"manual_login:owner:{SESSION_ID}", SESSION_TTL_SECONDS, EMAIL)
+    r.setex(f"manual_login:owner:{SESSION_ID}", SESSION_TTL_SECONDS, "1")
+    if status in {"success", "cancelled", "expired", "error"}:
+        r.delete(key("control"))
+        (SESSION_DIR / f"{SESSION_ID}.jpg").unlink(missing_ok=True)
 
 
 def proxy_config() -> dict | None:
@@ -123,7 +124,7 @@ async def apply_command(page, command: dict) -> None:
             await page.goto(url, wait_until="domcontentloaded")
     elif kind == "finish":
         if await is_logged_in(page):
-            set_status("success", "✅ 登录态已保存，可以关闭本页", url=page.url)
+            set_status("success", "✅ 登录态已保存，可以关闭本页")
             raise SystemExit(0)
         set_status("waiting", "浏览器还没有检测到已登录，请先完成 Epic 登录")
     elif kind == "cancel":
@@ -132,7 +133,7 @@ async def apply_command(page, command: dict) -> None:
 
 
 async def main() -> int:
-    if not SESSION_ID or not EMAIL:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", SESSION_ID) or not EMAIL:
         raise SystemExit("MANUAL_LOGIN_SESSION_ID and EPIC_EMAIL are required")
 
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
@@ -151,7 +152,7 @@ async def main() -> int:
         page = browser.pages[0] if browser.pages else await browser.new_page()
         await page.set_viewport_size({"width": 1280, "height": 720})
         await page.goto(URL_LOGIN, wait_until="domcontentloaded", timeout=60000)
-        set_status("waiting", "请在画面中完成 Epic 登录和验证码", url=page.url)
+        set_status("waiting", "请在画面中完成 Epic 登录和验证码")
 
         deadline = time.time() + SESSION_TTL_SECONDS
         last_shot = 0.0
@@ -171,7 +172,7 @@ async def main() -> int:
                 except SystemExit:
                     raise
                 except Exception as exc:
-                    set_status("waiting", f"操作失败: {type(exc).__name__}", url=page.url)
+                    set_status("waiting", f"操作失败: {type(exc).__name__}")
 
             # Best-effort prefill; the human can still edit both fields in the picture.
             if not filled_email:
@@ -181,7 +182,7 @@ async def main() -> int:
                         if not await email_input.input_value():
                             await email_input.fill(EMAIL)
                         filled_email = True
-                        set_status("waiting", "邮箱已填入，请完成页面上的验证码", url=page.url)
+                        set_status("waiting", "邮箱已填入，请完成页面上的验证码")
             if not filled_password:
                 with suppress(Exception):
                     password_input = page.locator("#password").first
@@ -189,18 +190,18 @@ async def main() -> int:
                         if password:
                             await password_input.fill(password)
                         filled_password = True
-                        set_status("waiting", "密码已填入，请完成页面上的验证码", url=page.url)
+                        set_status("waiting", "密码已填入，请完成页面上的验证码")
 
             now = time.time()
             if now - last_shot >= SCREENSHOT_INTERVAL_SECONDS:
                 try:
                     await page.screenshot(path=str(screenshot_path), type="jpeg", quality=75, full_page=False)
                     if await is_logged_in(page):
-                        set_status("ready", "✅ 已检测到登录成功，请点击「完成并保存」", url=page.url)
+                        set_status("ready", "✅ 已检测到登录成功，请点击「完成并保存」")
                     else:
-                        set_status("waiting", "请在画面中完成 Epic 登录和验证码", url=page.url)
+                        set_status("waiting", "请在画面中完成 Epic 登录和验证码")
                 except Exception as exc:
-                    set_status("waiting", f"截图失败: {type(exc).__name__}", url=page.url)
+                    set_status("waiting", f"截图失败: {type(exc).__name__}")
                 last_shot = now
 
             await asyncio.sleep(0.2)

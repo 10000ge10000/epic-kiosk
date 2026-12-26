@@ -24,6 +24,19 @@ ENV/
 
 # 用户数据（运行时通过 volume 挂载，不应进入镜像）
 data/
+app/volumes/
+**/user_data/
+**/.env*
+**/*.db
+**/*.db-*
+**/*.log
+**/*.bak*
+**/*.patch
+**/runtime/
+**/__pycache__/
+**/secrets/
+**/.claude/
+**/.codex/
 
 # IDE 和编辑器
 .vscode/

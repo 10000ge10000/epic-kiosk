@@ -5,12 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#121416">
     <title>Epic 自动驾驶</title>
-    <link rel="icon" type="image/png" sizes="32x32" href="https://static-assets-prod.unrealengine.com/account-portal/static/epic-favicon-96x96.png">
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+    <link rel="icon" href="data:,">
+    <meta name="referrer" content="no-referrer">
     <script>if (location.pathname === '/' || location.pathname === '/preview/v4') document.documentElement.classList.add('design-v4');</script>
     <style>
-        @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+        *, ::before, ::after { box-sizing:border-box; border:0 solid currentColor; }
+        h1,h2,h3,h4,p,figure,ul,ol,pre { margin:0; }
+        button,input { padding:0; color:inherit; background:transparent; }
+        img,svg { display:block; vertical-align:middle; }
+        a { text-decoration:inherit; }
 
         :root {
             --ink: #121416; --ink-raised: #191C1F; --ink-soft: #22262A; --ink-deep: #090A0B;
@@ -220,6 +223,30 @@
         .error-steps-box .field-label { margin:0 0 8px; }
         .error-steps-box ol { margin:0; padding-left:18px; color:#496C8D; font-size:13px; line-height:1.65; }
         @media (max-width:520px) { .modal-hero { padding:20px 20px 18px; } .modal-body { padding:18px 20px; } .modal-footer { grid-template-columns:1fr; padding:14px 20px 18px; } .guide-step-card { grid-template-columns:1fr; } .guide-jump-btn { width:100%; } .success-perks { grid-template-columns:1fr; } }
+        @media (min-width:721px) and (max-width:1080px) {
+            .design-v4 .view-lead > .lead-note { display:none; }
+        }
+        @media (min-width:1081px) {
+            .design-v4 .view-lead > div:first-child { width:calc(100% - 295px); }
+        }
+        .cycle-row { grid-column:1 / -1; display:flex; gap:12px; flex-wrap:wrap; align-items:center; padding:13px 18px; background:#fff; border:1px solid #D4E2F2; border-radius:14px; color:#345578; font-size:13px; font-variant-numeric:tabular-nums; }
+        .cycle-row strong { color:#153B6D; font-weight:800; }
+        .cycle-row progress { flex:1 1 100px; height:8px; max-width:260px; appearance:none; border-radius:8px; background:#DEEAFA; overflow:hidden; }
+        .cycle-row progress::-webkit-progress-bar { background:#DEEAFA; }
+        .cycle-row progress::-webkit-progress-value { background:#276DFF; border-radius:8px; }
+        .cycle-row progress::-moz-progress-bar { background:#276DFF; border-radius:8px; }
+        #cycle-details { display:flex; flex-wrap:wrap; gap:4px 14px; }
+        #cycle-details span { white-space:nowrap; }
+        .design-v4 .system-rail .rail-item:nth-of-type(4) { border-right:0; }
+        .cycle-row time { white-space:nowrap; margin-left:auto; color:#496C8D; }
+        .cycle-row [data-attention] { color:#905408; }
+        @media (max-width:720px) {
+            .cycle-row { gap:7px 12px; padding:12px 14px; }
+            .cycle-row time { margin-left:0; }
+            .cycle-row progress { max-width:none; }
+            #cycle-details { flex-basis:100%; display:grid; grid-template-columns:repeat(2,1fr); line-height:1.5; }
+            .design-v4 .view-lead h2 { font-size:clamp(26px,8vw,38px); }
+        }
     </style>
 </head>
 <body>
@@ -251,21 +278,27 @@
             <article class="rail-item"><span class="rail-index">02</span><div><p class="rail-label">今日领取</p><p class="rail-value" id="stat-today">--</p></div></article>
             <article class="rail-item"><span class="rail-index">03</span><div><p class="rail-label">累计资产</p><p class="rail-value" id="stat-total">--</p></div></article>
             <article class="rail-item"><span class="rail-index">04</span><div><p class="rail-label">队列任务</p><p class="rail-value" id="stat-queue">--</p></div></article>
+            <div id="cycle-row" class="cycle-row hidden" role="group" aria-label="本期领取进度">
+                <strong id="cycle-result"></strong>
+                <progress id="cycle-bar" aria-label="本期已完成账号占比"></progress>
+                <span id="cycle-details"></span>
+                <time id="cycle-deadline"></time>
+            </div>
         </section>
 
         <main id="main-content">
             <section id="view-deposit" class="tab-content" role="tabpanel" aria-labelledby="tab-deposit">
                 <div class="view-lead">
-                    <div><p class="eyebrow">Mission / account automation</p><h2>每周的游戏，<br>自动进入你的收藏架。</h2><p>提交账号后，系统建立领取任务并持续展示可验证的运行过程。这里不是普通表单，而是你的游戏托管起点。</p></div>
-                    <div class="lead-note"><strong>OPERATING NOTE</strong>账号、任务和日志始终留在同一条操作路径上；遇到人工验证会明确停止并给出下一步。</div>
+                    <div><p class="eyebrow">Mission / account automation</p><h2>本周免费游戏，<br>领取进度一目了然。</h2><p>验证并保存账号后，系统会按期安排任务。本期全部游戏确认入库后才计为完成。</p></div>
+                    <div class="lead-note"><strong>OPERATING NOTE</strong>遇到人工验证或价格不明确时，系统会暂停并提示你核对。</div>
                 </div>
                 <div id="work-area-container" class="mission-stage">
                     <form id="deposit-form" class="passport" novalidate onsubmit="startVerify(); return false;">
                         <div class="passport-top"><div><p class="passport-kicker">ACCOUNT PASS / 01</p><h3>签发托管通行证</h3><p class="passport-copy">验证完成后，账号将进入每周免费游戏的自动领取流程。</p></div><span class="passport-stamp"><span class="state-dot" aria-hidden="true"></span>安全操作</span></div>
-                        <aside class="security-note" aria-label="账号安全说明"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 8v4m0 4h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"></path></svg><div><h4>提交前请确认</h4><ul><li>建议使用专门领取周免的 Epic 账号；关闭两步验证会降低账号安全性。</li><li>不要在公共设备上勾选记住邮箱。<a href="https://www.epicgames.com/id/register" target="_blank" rel="noopener noreferrer">注册 Epic 账号</a> · <a href="https://www.epicgames.com/account/password" target="_blank" rel="noopener noreferrer">账号设置</a></li><li>停止托管会删除本地账号记录和浏览器登录态，不会删除 Epic 账号。</li></ul></div></aside>
+                        <aside class="security-note" aria-label="账号安全说明"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 8v4m0 4h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"></path></svg><div><h4>提交前请确认</h4><ul><li>请保留两步验证，仅托管本人有权使用的账号。</li><li>不要在公共设备上勾选记住邮箱。<a href="https://www.epicgames.com/id/register" target="_blank" rel="noopener noreferrer">注册 Epic 账号</a> · <a href="https://www.epicgames.com/account/password" target="_blank" rel="noopener noreferrer">账号设置</a></li><li>停止托管会删除本地账号记录和浏览器登录态，不会删除 Epic 账号。</li></ul></div></aside>
                         <div class="account-form">
                             <div class="field-group"><label class="field-label" for="d_email">Epic 邮箱</label><input id="d_email" class="field-input" type="email" autocomplete="username" placeholder="name@example.com" required></div>
-                            <div class="field-group"><label class="field-label" for="d_password">Epic 密码</label><div class="password-field"><input id="d_password" class="field-input" type="password" autocomplete="current-password" placeholder="仅用于自动登录验证" required><button type="button" class="password-toggle" onclick="togglePwd('d_password', this)" title="显示密码" aria-label="显示密码"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm6 0c-1.5 4-4.5 6-9 6s-7.5-2-9-6c1.5-4 4.5-6 9-6s7.5 2 9 6Z"></path></svg></button></div><span class="field-hint">仅在提交验证时使用；启动后密码输入框会清空。</span></div>
+                            <div class="field-group"><label class="field-label" for="d_password">Epic 密码</label><div class="password-field"><input id="d_password" class="field-input" type="password" autocomplete="current-password" placeholder="输入 Epic 账号密码" required><button type="button" class="password-toggle" onclick="togglePwd('d_password', this)" title="显示密码" aria-label="显示密码"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm6 0c-1.5 4-4.5 6-9 6s-7.5-2-9-6c1.5-4 4.5-6 9-6s7.5 2 9 6Z"></path></svg></button></div><span class="field-hint">确认托管后，凭据将加密保存，供后续任务使用。</span></div>
                             <div class="form-options"><input id="remember_email" class="custom-checkbox" type="checkbox"><label for="remember_email">在此设备记住邮箱</label></div>
                             <div class="button-row"><button id="btn-deposit" class="btn btn-primary" type="submit"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9" d="M8 5v14l11-7z"></path></svg><span>启动引擎</span></button><button id="btn-delete" class="btn btn-secondary" type="button" onclick="deleteAccount()">停止托管并删除账号数据</button></div>
                         </div>
@@ -391,12 +424,12 @@
                         <button type="button" class="modal-close" onclick="closePrecheckModal()" aria-label="关闭弹窗">&times;</button>
                     </div>
                     <h3 id="precheck-modal-title">托管前请先确认</h3>
-                    <p id="precheck-modal-desc">为确保自动领取顺利通过且不影响主号安全，请核对以下两项条件：</p>
+                    <p id="precheck-modal-desc">请先确认账号归属，并了解托管方式。</p>
                 </div>
                 <div class="modal-body">
                     <ul class="precheck-list">
-                        <li class="precheck-item"><span class="precheck-badge">01</span><div><strong>这是专门用于周免的新注册 Epic 账号吗？</strong><span>建议使用独立注册的小号托管，与常用主号和消费资产完全隔离。</span></div></li>
-                        <li class="precheck-item"><span class="precheck-badge">02</span><div><strong>该账号是否已经关闭了两步验证（2FA）？</strong><span>开启邮箱 / 验证器 / 短信双重认证会导致自动登录被验证码拦截。</span></div></li>
+                        <li class="precheck-item"><span class="precheck-badge">01</span><div><strong>这是你有权使用的账号吗？</strong><span>托管后，系统会保存加密凭据和浏览器登录状态。</span></div></li>
+                        <li class="precheck-item"><span class="precheck-badge">02</span><div><strong>保留两步验证（2FA）</strong><span>若 Epic 要求你本人验证，任务会暂停，需要你到官网处理。</span></div></li>
                     </ul>
                 </div>
                 <div class="modal-footer">
@@ -421,16 +454,16 @@
                         <div class="guide-step-card">
                             <div>
                                 <div class="guide-step-head"><span class="guide-step-tag">STEP 01</span><strong>注册专用 Epic 新账号</strong></div>
-                                <p>用空闲邮箱注册独立小号专门领周免（已有小号可直接跳过）。</p>
+                                <p>请使用本人的 Epic 账号，已有账号可跳过注册。</p>
                             </div>
                             <a class="guide-jump-btn is-primary" href="https://www.epicgames.com/id/register" target="_blank" rel="noopener noreferrer"><span>一键注册</span><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 17 17 7M9 7h8v8"></path></svg></a>
                         </div>
                         <div class="guide-step-card">
                             <div>
-                                <div class="guide-step-head"><span class="guide-step-tag">STEP 02</span><strong>关闭两步验证（2FA）</strong></div>
-                                <p>登录后进入「密码与安全」，将邮箱 / 验证器 / 短信双重认证关闭。</p>
+                                <div class="guide-step-head"><span class="guide-step-tag">STEP 02</span><strong>检查账号安全设置</strong></div>
+                                <p>请保留两步验证，并确认自己能收到安全提醒。</p>
                             </div>
-                            <a class="guide-jump-btn is-outline" href="https://www.epicgames.com/account/password" target="_blank" rel="noopener noreferrer"><span>一键关闭</span><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 17 17 7M9 7h8v8"></path></svg></a>
+                            <a class="guide-jump-btn is-outline" href="https://www.epicgames.com/account/password" target="_blank" rel="noopener noreferrer"><span>安全设置</span><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 17 17 7M9 7h8v8"></path></svg></a>
                         </div>
                     </div>
                     <div class="guide-tip"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m5 13 4 4L19 7"></path></svg><span>两步完成后回到本页面，输入该账号邮箱密码并点击「启动引擎」即可。</span></div>
@@ -445,6 +478,32 @@
 
     <script>
         {% raw %}
+        async function requestJSON(url, method, payload, options = {}) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 20000);
+            try {
+                const response = await fetch(url, {
+                    method, signal:controller.signal, mode:'same-origin', redirect:'error',
+                    cache:'no-store',
+                    headers:{...(payload ? {'Content-Type':'application/json'} : {}), ...options.headers},
+                    body:payload ? JSON.stringify(payload) : undefined,
+                });
+                const data = await response.json().catch(() => null);
+                if (!response.ok || data === null) {
+                    const error = new Error('请求失败');
+                    error.response = {status:response.status, data:data || {}};
+                    throw error;
+                }
+                return {data};
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+        const api = {
+            get: (url, options) => requestJSON(url, 'GET', null, options),
+            post: (url, data, options) => requestJSON(url, 'POST', data, options),
+        };
+
         let pollTimer = null; let pollStartedAt = 0, pollFailures = 0, pollBusy = false;
         let activeTask = null;
         let accountAccessToken = '';
@@ -452,7 +511,7 @@
         let lastModalFocus = null;
         let activeModal = null;
         let lobbyTimer = null; let lobbyBusy = false; let logUserCleared = false;
-        let currentTabName = 'deposit'; let lastRenderedLogCount = 0;
+        let currentTabName = 'deposit';
 
         function renderTerminal(text) {
             const el = document.getElementById('status-log');
@@ -469,41 +528,31 @@
             if (currentTabName !== 'deposit' || document.hidden) return;
             lobbyBusy = true;
             try {
-                const res = await axios.get('/api/active_task/logs');
+                const res = await api.get('/api/active_task/logs');
                 const data = res.data;
                 if (activeTask) return;
-                const logs = Array.isArray(data.logs) ? data.logs : [];
+                const title = document.getElementById('task-panel-title');
+                const summary = document.getElementById('task-summary-text');
                 if (data.active && data.task) {
-                    const modeText = data.task.mode === 'verify' ? '账号验证' : '周免领取';
-                    document.getElementById('task-panel-title').textContent = '当前任务（后台运行中）';
-                    document.getElementById('task-summary-text').textContent = `后台任务运行中 [acct-${data.task.account_ref}] · 模式: ${modeText}`;
-                    updateTaskSteps(logs.length ? logs[logs.length - 1] : '运行中', 'running');
-                    if (!logUserCleared || logs.length !== lastRenderedLogCount) {
-                        logUserCleared = false;
-                        lastRenderedLogCount = logs.length;
-                        renderTerminal(logs.length ? logs.join('\n') : '> 任务初始化中...');
-                    }
-                    scheduleLobbyPoll(2000);
+                    const mode = data.task.mode === 'verify' ? '账号验证' : '周免领取';
+                    title.textContent = '后台任务运行中';
+                    summary.textContent = mode + '进行中';
+                    updateTaskSteps(mode, 'running');
+                    if (!logUserCleared) renderTerminal('> 正在处理任务，详细进度仅向提交者显示。');
+                    scheduleLobbyPoll(4000);
                 } else {
-                    document.getElementById('task-panel-title').textContent = '当前任务';
-                    if (data.last_task) {
-                        const finishedTime = data.last_task.finished_at ? new Date(data.last_task.finished_at * 1000).toLocaleTimeString('zh-CN', {hour:'2-digit',minute:'2-digit',second:'2-digit'}) : '';
-                        const duration = data.last_task.duration_seconds ? ` · 耗时 ${data.last_task.duration_seconds}s` : '';
-                        document.getElementById('task-summary-text').textContent = `系统待机中 · 最近任务 [acct-${data.last_task.account_ref}] 于 ${finishedTime} 完成${duration}`;
-                    } else {
-                        document.getElementById('task-summary-text').textContent = '系统待机中。所有周免任务均已完成，等待下一次周期调度。';
+                    title.textContent = '当前任务';
+                    summary.textContent = '系统待机中，当前没有正在执行的任务。';
+                    if (data.last_task?.finished_at) {
+                        const ended = new Date(data.last_task.finished_at * 1000);
+                        const duration = data.last_task.duration_seconds;
+                        summary.textContent = '最近一次执行结束于 ' +
+                            ended.toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'}) +
+                            (duration ? ' · 耗时 ' + duration + ' 秒' : '');
                     }
                     updateTaskSteps('', '');
-                    if (!logUserCleared) {
-                        let content = '';
-                        if (logs.length) {
-                            content = logs.join('\n') + '\n\n' + '> [系统待机] 等待下一次周期调度任务...';
-                        } else {
-                            content = '> 系统待机中。所有周免任务均已完成，等待下一次周期调度。\n> 准备就绪。';
-                        }
-                        renderTerminal(content);
-                    }
-                    scheduleLobbyPoll(5000);
+                    if (!logUserCleared) renderTerminal('> 等待新任务。本期完成情况见上方进度。');
+                    scheduleLobbyPoll(10000);
                 }
             } catch (err) {
                 scheduleLobbyPoll(6000);
@@ -519,21 +568,26 @@
         const ERROR_CONFIGS = {
             proxy_unavailable: { title:'网络出口暂时不可用', desc:'这不是您账号的问题。系统的网络出口暂时无法连接，已多次自动重试仍未恢复，请稍后重新提交。', steps:false, icon:'warning', tone:'warning' },
             eula_failed: { title:'需要您帮忙操作一下', desc:'这个账号需要先同意 Epic 的服务协议，系统自动处理失败了。', steps:true, icon:'info', tone:'warning' },
+            purchase_review_required: { title:'请核对商品和价格', desc:'系统无法确认这是免费操作，已停止。请自行在官方商店检查。', steps:false, icon:'warning', tone:'warning' },
+            unconfirmed: { title:'结果待核对', desc:'没有收到明确的入库结果，请在 Epic 游戏库核对。', steps:false, icon:'warning', tone:'warning' },
+            report_failed: { title:'领取记录同步失败', desc:'游戏结果已保存，请核对游戏库，避免重复提交。', steps:false, icon:'warning', tone:'warning' },
+            cloudflare_blocked: { title:'访问受限', desc:'站点限制了请求，已停止自动重试。', steps:true, icon:'warning', tone:'warning' },
+            region_unavailable: { title:'本期部分或全部游戏在该地区不可用', desc:'已保留其他游戏的结果，地区受限的商品不会重复提交。', steps:false, icon:'info', tone:'warning' },
             email_not_found: { title:'邮箱未注册', desc:'Epic 提示这个邮箱没有账号，多半是邮箱填错了。请核对邮箱拼写后重新提交，密码不用改。', steps:false, icon:'x', tone:'danger' },
             invalid_credentials: { title:'密码错误', desc:'您输入的邮箱或密码不正确，请检查后重新提交。', steps:false, icon:'x', tone:'danger' },
             account_locked: { title:'账号被锁定', desc:'该 Epic 账号已被锁定，请登录 Epic 官网解锁后再试。', steps:true, icon:'lock', tone:'danger' },
             captcha_failed: { title:'验证码识别困难', desc:'系统暂时无法稳定通过验证码，已停止本次操作，稍后可以重新尝试。', steps:false, icon:'warning', tone:'warning' },
-            captcha_manual_required: { title:'需要人工完成验证码', desc:'Epic 触发了需要人工处理的验证码。系统已停止自动重试，避免继续触发风控；请联系管理员完成一次登录后再试。', steps:true, icon:'warning', tone:'warning' },
-            captcha_invalid: { title:'验证码被 Epic 拒绝', desc:'Epic 判定本次验证码无效，这与您的账号和密码无关。系统会在约 2 分钟后自动重试一次，请不要重复提交。', steps:false, icon:'warning', tone:'warning' },
-            login_page_timeout: { title:'登录页面未能正常加载', desc:'Epic 登录页的验证码门禁挡住了提交按钮，这与您的账号和密码无关。系统会在约 3 分钟后自动重试一次，请不要重复提交。', steps:false, icon:'clock', tone:'warning' },
-            two_factor_required: { title:'该账号开启了两步验证', desc:'自动化无法完成邮箱验证码环节。请在 Epic 账户设置 → 密码与安全中关闭两步验证后重新托管。', steps:true, icon:'lock', tone:'danger' },
+            captcha_manual_required: { title:'需要人工完成验证码', desc:'请在 Epic 官方网站自行完成验证。系统已停止自动重试。', steps:true, icon:'warning', tone:'warning' },
+            captcha_invalid: { title:'验证码被 Epic 拒绝', desc:'Epic 未确认本次验证，已停止自动重试，请到官网核对。', steps:false, icon:'warning', tone:'warning' },
+            login_page_timeout: { title:'登录页面未能正常加载', desc:'等待登录页面超时，尚未确认原因。请稍后重试。', steps:false, icon:'clock', tone:'warning' },
+            two_factor_required: { title:'该账号开启了两步验证', desc:'请保留两步验证，并到 Epic 官方网站自行完成验证。', steps:true, icon:'lock', tone:'danger' },
             provider_timeout: { title:'验证码服务暂时不可用', desc:'验证码识别服务暂时不可用，系统会自动切换并延迟重试，无需重复提交。', steps:false, icon:'clock', tone:'warning' },
-            captcha_unsolved: { title:'验证码未能自动完成', desc:'系统未能自动完成验证码，会低频补跑一次；若仍失败需要人工处理。', steps:false, icon:'warning', tone:'warning' },
+            captcha_unsolved: { title:'验证码未能自动完成', desc:'本次验证未完成，请到 Epic 官方网站自行处理。', steps:false, icon:'warning', tone:'warning' },
             page_timeout: { title:'页面导航超时', desc:'Epic 页面响应缓慢，本次任务已停止重复操作，系统将在稍后低频重试。', steps:false, icon:'clock', tone:'warning' },
             driver_crash: { title:'浏览器驱动断连', desc:'系统会稍后自动重试；若频繁出现，请联系管理员查看日志。', steps:false, icon:'warning', tone:'warning' },
-            session_invalid: { title:'登录状态失效', desc:'本地登录态已清理但 Epic 仍拒绝登录，请稍后重新提交或联系管理员。', steps:false, icon:'key', tone:'warning' },
+            session_invalid: { title:'登录状态失效', desc:'登录状态无效。已保留托管资料，请到 Epic 官网核对。', steps:false, icon:'key', tone:'warning' },
             all_owned: { title:'所有游戏已在库中', desc:'本次周免游戏您的账号已全部拥有，无需重复领取。', steps:false, icon:'info', tone:'warning' },
-            checkout_failed: { title:'暂时无法确认领取结果', desc:'验证码已经通过，但系统没有获得明确的入库结果。为避免误报成功，本次任务已停止，请稍后重试并检查 Epic 游戏库。', steps:false, icon:'warning', tone:'warning' },
+            checkout_failed: { title:'暂时无法确认领取结果', desc:'系统没有获得明确的入库结果，请检查 Epic 游戏库。', steps:false, icon:'warning', tone:'warning' },
             unknown_error: { title:'本次领取没有完成', desc:'系统未能确认游戏已经入库。账号托管信息不会因此删除，请稍后再试。', steps:false, icon:'warning', tone:'warning' },
             login_timeout: { title:'登录超时', desc:'网络波动导致登录超时，请稍后重试。', steps:false, icon:'clock', tone:'warning' },
             network_timeout: { title:'网络连接超时', desc:'Epic 服务可能暂时不可用，请稍后重试。', steps:false, icon:'clock', tone:'warning' },
@@ -543,7 +597,11 @@
         const ICONS = { info:'<circle cx="12" cy="12" r="9"></circle><path d="M12 10v5m0-8h.01"></path>', x:'<circle cx="12" cy="12" r="9"></circle><path d="m9 9 6 6m0-6-6 6"></path>', lock:'<rect x="5" y="10" width="14" height="10" rx="2"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3"></path>', warning:'<path d="M12 3 2.8 19a1.5 1.5 0 0 0 1.3 2h15.8a1.5 1.5 0 0 0 1.3-2L12 3Z"></path><path d="M12 9v4m0 3h.01"></path>', clock:'<circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path>', key:'<circle cx="8" cy="15" r="3"></circle><path d="m10.5 12.5 7-7m-2 0 2 2m-5 1 2 2"></path>' };
 
         document.addEventListener('DOMContentLoaded', () => {
-            loadRememberedEmail(); fetchSystemStats(); window.setInterval(fetchSystemStats, 30000);
+            loadRememberedEmail();
+            document.getElementById('remember_email').addEventListener('change', event => {
+                if (!event.target.checked) saveRememberedEmail('');
+            });
+            fetchSystemStats(); window.setInterval(fetchSystemStats, 30000);
             fetchLobbyLogs();
             document.addEventListener('visibilitychange', () => {
                 if (!document.hidden && currentTabName === 'deposit' && !activeTask) {
@@ -574,59 +632,82 @@
         function dismissToast(toast) { if (!toast || !toast.isConnected) return; toast.classList.add('hiding'); window.setTimeout(() => toast.remove(), 180); }
         function escapeHtml(value) { return String(value ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#039;'); }
         function safeHttpUrl(value, fallback = '') { try { const url = new URL(String(value), window.location.origin); return ['http:','https:'].includes(url.protocol) ? url.href : fallback; } catch { return fallback; } }
-        function loadRememberedEmail() { const email = localStorage.getItem('remembered_email'); if (email && localStorage.getItem('remember_email_checked') === 'true') { document.getElementById('d_email').value=email; document.getElementById('q_email').value=email; document.getElementById('remember_email').checked=true; } }
-        const saveRememberedEmail = function(email) { const remember = document.getElementById('remember_email').checked; if (remember && email) { localStorage.setItem('remembered_email', email); localStorage.setItem('remember_email_checked','true'); } else if (!remember) { localStorage.removeItem('remembered_email'); localStorage.setItem('remember_email_checked','false'); } };
+        function loadRememberedEmail() {
+            try {
+                const email = localStorage.getItem('remembered_email');
+                localStorage.removeItem('confirmed_deposit_emails');
+                if (email && localStorage.getItem('remember_email_checked') === 'true') {
+                    document.getElementById('d_email').value = email;
+                    document.getElementById('q_email').value = email;
+                    document.getElementById('remember_email').checked = true;
+                }
+            } catch {}
+        }
+        function saveRememberedEmail(email) {
+            const remember = document.getElementById('remember_email').checked;
+            try {
+                if (remember && email) {
+                    localStorage.setItem('remembered_email', email);
+                    localStorage.setItem('remember_email_checked', 'true');
+                } else {
+                    localStorage.removeItem('remembered_email');
+                    localStorage.removeItem('remember_email_checked');
+                }
+            } catch {}
+        }
         function setServiceState(state, label) { const el = document.getElementById('service-status'); if (!el) return; el.className = `header-utility service-state ${state === 'unavailable' ? 'is-unavailable' : state === 'checking' ? 'is-checking' : ''}`; el.lastElementChild.textContent=label; }
-        async function fetchSystemStats() { try { const res = await axios.get('/api/system_stats'); const data=res.data; document.getElementById('stat-accounts').textContent=`${data.verified_accounts || 0}/${data.total_accounts || 0}`; document.getElementById('stat-today').textContent=data.today_claims ?? 0; document.getElementById('stat-total').textContent=data.total_claims ?? 0; // processing_count 已经是 task_runs 里 queued+running+deferred 的完整在途集合，
+        function renderCycle(progress) {
+            const row = document.getElementById('cycle-row');
+            row.classList.toggle('hidden', !progress?.total);
+            if (!progress?.total) return;
+            const {done,total,unavailable,manual,pending,failed} = progress;
+            document.getElementById('cycle-result').textContent = '本期已完成 ' + done + ' / ' + total;
+            const bar = document.getElementById('cycle-bar');
+            bar.max = total;
+            bar.value = done;
+            const details = document.getElementById('cycle-details');
+            const groups = [
+                [pending, '待处理'], [unavailable, '地区不可用'],
+                [manual, '需人工处理'], [failed, '未成功'],
+            ].filter(([n]) => n > 0).map(([n,label]) => {
+                const category = document.createElement('span');
+                category.textContent = label + ' ' + n;
+                return category;
+            });
+            details.replaceChildren(...groups);
+            details.toggleAttribute('data-attention', Boolean(manual || failed));
+            const deadline = document.getElementById('cycle-deadline');
+            deadline.textContent = progress.ends_at ? formatPromotionEnd(progress.ends_at) : '';
+        }
+        async function fetchSystemStats() { try { const res = await api.get('/api/system_stats'); const data=res.data; document.getElementById('stat-accounts').textContent=`${data.verified_accounts || 0}/${data.total_accounts || 0}`; document.getElementById('stat-today').textContent=data.today_claims ?? 0; document.getElementById('stat-total').textContent=data.total_claims ?? 0; // processing_count 已经是 task_runs 里 queued+running+deferred 的完整在途集合，
             // 再加 redis 队列长度会把同一个排队任务算两遍。
             document.getElementById('stat-queue').textContent=data.processing_count ?? 0; const hb=data.worker_heartbeat_age_seconds, oldest=data.oldest_active_seconds, wh=data.warp_healthy, wt=data.warp_total;
             // 绿灯此前只证明 web 容器活着 —— worker 挂掉时页面依然全绿，
             // 用户照常提交而任务永远躺在队列里。现在把调度器心跳、队列积压
             // 和 WARP 出口健康一并纳入判断。
-            const progress=data.cycle_progress, cycleIncomplete=progress && progress.total>0 && progress.done<progress.total;
+            renderCycle(data.cycle_progress);
             if (hb === null || hb === undefined || hb > 180) setServiceState('unavailable','调度器离线');
+            else if (data.deployment_paused) setServiceState('checking','服务更新中');
             else if (data.proxy_breaker_open) setServiceState('unavailable','出口不可用·已暂停领取');
-            else if (cycleIncomplete && data.last_success_age_seconds > 129600) setServiceState('unavailable','领取异常·长时间无成功');
+            else if (data.claim_stalled) setServiceState('unavailable','领取异常·长时间无成功');
+            else if (wt && wh === 0) setServiceState('unavailable','出口暂不可用');
             else if (wt && wh !== null && wh < wt) setServiceState('checking',`出口降级 ${wh}/${wt}`);
             else if (oldest && oldest > 900) setServiceState('checking',`队列积压 ${Math.round(oldest/60)} 分钟`);
+            else if (data.cycle_progress?.manual || data.cycle_progress?.failed) setServiceState('checking','部分任务需核对');
             else setServiceState('online','服务状态正常');
             } catch (error) { console.error('Failed to fetch stats:', error); setServiceState('unavailable','服务状态暂不可用'); } }
         function switchTab(tab) { currentTabName = tab; ['deposit','query','free-games'].forEach(name => { const active=name===tab; const view=document.getElementById(`view-${name}`); const button=document.getElementById(`tab-${name}`); view.classList.toggle('hidden',!active); button.className=`tab-btn ${active ? 'tab-btn-active' : 'tab-btn-inactive'}`; button.setAttribute('aria-selected',String(active)); button.tabIndex=active?0:-1; }); document.getElementById('stats-section').classList.toggle('hidden',tab !== 'deposit'); if (tab === 'deposit' && !activeTask) scheduleLobbyPoll(100); if (tab === 'free-games') fetchFreeGames(); }
         function formatPromotionEnd(value) { if (!value) return '促销时间以 Epic 商店为准'; const date=new Date(value); return Number.isNaN(date.getTime()) ? '促销时间以 Epic 商店为准' : `截至 ${date.toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}`; }
         function fallbackCover() { return '<div class="cover-fallback" aria-hidden="true"><svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" d="M8 12h.01M16 12h.01M7 18h10a4 4 0 0 0 4-4v-2a4 4 0 0 0-4-4h-1l-1-2H9L8 8H7a4 4 0 0 0-4 4v2a4 4 0 0 0 4 4Z"></path><path d="M8 12h3m-1.5-1.5v3"></path></svg></div>'; }
-        async function fetchFreeGames() { const skeleton=document.getElementById('free-games-skeleton'); const grid=document.getElementById('free-games-grid'); const empty=document.getElementById('free-games-empty'); skeleton.classList.remove('hidden'); grid.classList.add('hidden'); empty.classList.add('hidden'); try { const res=await axios.get('/api/free_games'); const games=Array.isArray(res.data.data) ? res.data.data : []; skeleton.classList.add('hidden'); if (!games.length || (games.length===1 && !games[0].slug)) { empty.classList.remove('hidden'); return; } grid.innerHTML=games.map(game => { const url=safeHttpUrl(game.url,'https://store.epicgames.com/zh-CN/free-games'); const image=safeHttpUrl(game.image); const title=escapeHtml(game.title || '未知游戏'); return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="free-game-card" aria-label="前往 Epic 商店查看 ${title}"><div class="free-cover">${image ? `<img src="${escapeHtml(image)}" alt="${title}" loading="lazy" onerror="this.replaceWith(document.createRange().createContextualFragment(fallbackCover()))">` : fallbackCover()}</div><div class="game-info"><span class="free-badge">本周免费</span><h3 class="game-name">${title}</h3><p class="free-description">${escapeHtml(game.description || 'Epic Games Store 限时促销')}</p><span class="game-meta"><span class="state-dot" aria-hidden="true"></span>${escapeHtml(formatPromotionEnd(game.promotion_end))}</span></div></a>`; }).join(''); grid.classList.remove('hidden'); } catch (error) { skeleton.classList.add('hidden'); empty.classList.remove('hidden'); showToast('获取免费游戏失败','error'); } }
-        axios.interceptors.response.use(response => response, error => { if (error.response?.status === 403) showToast(error.response.data.msg || 'IP 已被封禁','error'); return Promise.reject(error); });
+        async function fetchFreeGames() { const skeleton=document.getElementById('free-games-skeleton'); const grid=document.getElementById('free-games-grid'); const empty=document.getElementById('free-games-empty'); skeleton.classList.remove('hidden'); grid.classList.add('hidden'); empty.classList.add('hidden'); try { const res=await api.get('/api/free_games'); const games=Array.isArray(res.data.data) ? res.data.data : []; skeleton.classList.add('hidden'); if (!games.length || (games.length===1 && !games[0].slug)) { empty.classList.remove('hidden'); return; } grid.innerHTML=games.map(game => { const url=safeHttpUrl(game.url,'https://store.epicgames.com/zh-CN/free-games'); const image=safeHttpUrl(game.image); const title=escapeHtml(game.title || '未知游戏'); return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="free-game-card" aria-label="前往 Epic 商店查看 ${title}"><div class="free-cover">${image ? `<img src="${escapeHtml(image)}" alt="${title}" loading="lazy" onerror="this.replaceWith(document.createRange().createContextualFragment(fallbackCover()))">` : fallbackCover()}</div><div class="game-info"><span class="free-badge">本周免费</span><h3 class="game-name">${title}</h3><p class="free-description">${escapeHtml(game.description || 'Epic Games Store 限时促销')}</p><span class="game-meta"><span class="state-dot" aria-hidden="true"></span>${escapeHtml(formatPromotionEnd(game.promotion_end))}</span></div></a>`; }).join(''); grid.classList.remove('hidden'); } catch (error) { skeleton.classList.add('hidden'); empty.classList.remove('hidden'); showToast('获取免费游戏失败','error'); } }
         function togglePwd(id, button) { const input=document.getElementById(id); const reveal=input.type==='password'; input.type=reveal?'text':'password'; button.title=reveal?'隐藏密码':'显示密码'; button.setAttribute('aria-label',button.title); }
         function updateTaskSteps(message, result='') { const text=String(message || '').toLowerCase(); let current=1; if (/(验证|登录|验证码|captcha|browser)/.test(text)) current=2; if (/(领取|保存|入库|claim|succeed)/.test(text)) current=3; document.querySelectorAll('.task-step').forEach(step => { const index=Number(step.dataset.step); step.classList.toggle('is-active',index===current && !['failed','manual_required'].includes(result)); step.classList.toggle('is-complete',index<current || (result==='succeeded' && index<=current)); }); }
         function setDepositBusy(busy) { const form=document.getElementById('deposit-form'); const button=document.getElementById('btn-deposit'); form.classList.toggle('is-busy',busy); form.querySelectorAll('input,button').forEach(el => { el.disabled=busy; }); button.setAttribute('aria-busy',String(busy)); button.innerHTML=busy ? '<span class="loader-mark" style="width:16px;height:16px;border-width:2px"></span><span>正在启动…</span>' : START_BUTTON_HTML; }
-        const PRECHECK_STORAGE_KEY = 'confirmed_deposit_emails';
-        function getConfirmedDepositEmails() {
-            try {
-                const raw = JSON.parse(localStorage.getItem(PRECHECK_STORAGE_KEY) || '[]');
-                return Array.isArray(raw) ? raw.map(normalizeEmailInput).filter(Boolean) : [];
-            } catch {
-                return [];
-            }
-        }
-        function hasConfirmedDepositPrecheck(email) {
-            const norm = normalizeEmailInput(email);
-            return Boolean(norm && getConfirmedDepositEmails().includes(norm));
-        }
-        function markDepositPrecheckConfirmed(email) {
-            const norm = normalizeEmailInput(email);
-            if (!norm) return;
-            const list = getConfirmedDepositEmails();
-            if (!list.includes(norm)) {
-                list.push(norm);
-                try { localStorage.setItem(PRECHECK_STORAGE_KEY, JSON.stringify(list)); } catch {}
-            }
-        }
-        function clearDepositPrecheckConfirmed(email) {
-            const norm = normalizeEmailInput(email);
-            if (!norm) return;
-            const next = getConfirmedDepositEmails().filter(item => item !== norm);
-            try { localStorage.setItem(PRECHECK_STORAGE_KEY, JSON.stringify(next)); } catch {}
-        }
+        // 预检仅在本页有效。
+        const confirmedThisPage = new Set();
+        const hasConfirmedDepositPrecheck = email => confirmedThisPage.has(normalizeEmailInput(email));
+        const markDepositPrecheckConfirmed = email => confirmedThisPage.add(normalizeEmailInput(email));
+        const clearDepositPrecheckConfirmed = email => confirmedThisPage.delete(normalizeEmailInput(email));
         function openPrecheckModal() {
             showPrecheckAsk();
             openModal('precheck-modal');
@@ -672,7 +753,7 @@
             renderTerminal('> 正在提交账号并准备浏览器环境。');
             updateTaskSteps('提交账号');
             try {
-                const res = await axios.post('/api/deposit', { email, password });
+                const res = await api.post('/api/deposit', { email, password });
                 if (res.data.status !== 'queued') {
                     showToast(res.data.msg, ['busy', 'degraded'].includes(res.data.status) ? 'warning' : 'error');
                     renderTerminal(`> ${res.data.msg}`);
@@ -680,7 +761,7 @@
                     return;
                 }
                 markDepositPrecheckConfirmed(email);
-                activeTask = { id: res.data.task_id, token: res.data.access_token };
+                activeTask = { id: res.data.task_id, token: res.data.access_token, email };
                 document.getElementById('d_password').value = '';
                 showToast(res.data.msg, 'success');
                 renderTerminal(`> ${res.data.msg}`);
@@ -709,20 +790,28 @@
             box.className = `query-feedback${toneClass ? ' ' + toneClass : ''}`;
             box.textContent = String(message);
         }
-        async function deleteAccount() { const email=document.getElementById('d_email').value; const password=document.getElementById('d_password').value; if (!email || !password) { showToast('请输入账号密码确认身份','warning'); return; } if (!window.confirm('确定停止托管并删除该账号的本地登录信息吗？此操作不会删除 Epic 账号，但需要重新提交密码才能再次托管。')) return; try { const session=await axios.post('/api/session',{email,password}); const res=await axios.post('/api/delete_account',{}, {headers:{Authorization:`Bearer ${session.data.access_token}`}}); showToast(res.data.msg,res.data.status==='success'?'success':'error'); if (res.data.status==='success') { clearDepositPrecheckConfirmed(email); document.getElementById('d_email').value=''; document.getElementById('d_password').value=''; clearAccountSession(); setQueryFeedback(''); localStorage.removeItem('remembered_email'); document.getElementById('remember_email').checked=false; fetchSystemStats(); } } catch { showToast('删除失败','error'); } }
+        async function deleteAccount() { const email=document.getElementById('d_email').value; const password=document.getElementById('d_password').value; if (!email || !password) { showToast('请输入账号密码确认身份','warning'); return; } if (!window.confirm('确定停止托管并删除该账号的本地登录信息吗？此操作不会删除 Epic 账号，但需要重新提交密码才能再次托管。')) return; try { const session=await api.post('/api/session',{email,password}); const res=await api.post('/api/delete_account',{}, {headers:{Authorization:`Bearer ${session.data.access_token}`}}); showToast(res.data.msg,res.data.status==='success'?'success':'error'); if (res.data.status==='success') { clearDepositPrecheckConfirmed(email); document.getElementById('d_email').value=''; document.getElementById('d_password').value=''; clearAccountSession(); setQueryFeedback(''); saveRememberedEmail(''); document.getElementById('remember_email').checked=false; fetchSystemStats(); } } catch { showToast('删除失败','error'); } }
         async function checkStatus() { if (!activeTask) return;
             // setInterval 不等上一次 await 返回，请求慢于 1.5 秒时会不断堆叠。
             if (pollBusy) return;
             // 任何情况下都必须有个头：此前只有 401/404/410 会停表，
             // 后端 5xx、网关抖动、或任务停在非终态都会让页面以 40 次/分钟无限重试。
-            if (pollStartedAt && Date.now()-pollStartedAt > 15*60*1000) {
+            if (pollStartedAt && Date.now()-pollStartedAt > 3*60*60*1000) {
                 clearInterval(pollTimer); showToast('任务状态查询超时，请刷新页面确认结果','warning',6000); resetUI(); return;
             }
             pollBusy=true;
-            try { const res=await axios.get(`/api/tasks/${encodeURIComponent(activeTask.id)}`,{headers:{Authorization:`Bearer ${activeTask.token}`}}); const logs=Array.isArray(res.data.logs)?res.data.logs:[]; if (logs.length) { renderTerminal(logs.join('\n')); } else if (res.data.msg) { renderTerminal(`> ${res.data.msg}`); } document.getElementById('task-summary-text').textContent=res.data.msg; updateTaskSteps(res.data.msg,res.data.status); if (res.data.status==='succeeded') { clearInterval(pollTimer); try { const confirmed=await axios.post('/api/confirm_success',{task_id:activeTask.id},{headers:{Authorization:`Bearer ${activeTask.token}`}}); accountAccessToken=confirmed.data.access_token; accountAccessTokenEmail=normalizeEmailInput(document.getElementById('d_email').value); const claimedGames=(res.data.games||[]).filter(game=>['claimed','owned'].includes(game.status)).map(game=>game.title).filter(Boolean); showModal({email:accountAccessTokenEmail,games:claimedGames}); showToast('恭喜，账号托管成功！','success'); } catch { showToast('验证通过，但账号保存失败，请重新提交一次','warning',6000); } resetUI(); fetchSystemStats(); } else if (res.data.status==='manual_required' || res.data.status==='failed') { clearInterval(pollTimer); showErrorModal(res.data.error_type || (res.data.status==='failed'?'unknown':'captcha_manual_required'),res.data.hint); resetUI(); }
-            // deferred = worker 已把任务放进延迟重试队列。此前没有这个分支，
-            // 状态既不是 succeeded 也不是 failed，定时器永不清除、页面无限轮询。
-            else if (res.data.status==='deferred') { clearInterval(pollTimer); showToast(res.data.msg || '已安排稍后自动重试，可以关闭页面','info',8000); resetUI(); }
+            try { const res=await api.get(`/api/tasks/${encodeURIComponent(activeTask.id)}`,{headers:{Authorization:`Bearer ${activeTask.token}`}}); const logs=Array.isArray(res.data.logs)?res.data.logs:[]; if (logs.length) { renderTerminal(logs.join('\n')); } else if (res.data.msg) { renderTerminal(`> ${res.data.msg}`); } document.getElementById('task-summary-text').textContent=res.data.msg; updateTaskSteps(res.data.msg,res.data.status); if (res.data.status==='succeeded') { clearInterval(pollTimer); try { const confirmed=await api.post('/api/confirm_success',{task_id:activeTask.id},{headers:{Authorization:`Bearer ${activeTask.token}`}}); accountAccessToken=confirmed.data.access_token; accountAccessTokenEmail=activeTask.email; const claimedGames=(res.data.games||[]).filter(game=>['claimed','owned'].includes(game.status)).map(game=>game.title).filter(Boolean); showModal({email:accountAccessTokenEmail,games:claimedGames}); showToast('恭喜，账号托管成功！','success'); } catch { showToast('验证通过，但账号保存失败，请重新提交一次','warning',6000); } resetUI(); fetchSystemStats(); } else if (res.data.status==='manual_required' || res.data.status==='failed') { clearInterval(pollTimer); showErrorModal(res.data.error_type || (res.data.status==='failed'?'unknown':'captcha_manual_required'),res.data.hint); resetUI(); }
+            // 延迟任务保留令牌，继续等到成功后确认保存。关闭页面将无法自动确认。
+            else if (res.data.status==='deferred' && !activeTask.deferred) {
+                activeTask.deferred = true;
+                clearInterval(pollTimer);
+                pollTimer = window.setInterval(checkStatus, 15000);
+                showToast('任务已延迟。请保留此页面，验证通过后才能保存托管。','info',8000);
+            } else if (res.data.status !== 'deferred' && activeTask.deferred) {
+                activeTask.deferred = false;
+                clearInterval(pollTimer);
+                pollTimer = window.setInterval(checkStatus, 1500);
+            }
             pollFailures=0;
             } catch (error) {
               if ([401,404,410].includes(error.response?.status)) { clearInterval(pollTimer); showToast('任务会话已失效，请刷新后重试','error'); resetUI(); }
@@ -821,12 +910,12 @@
             document.getElementById('query-result-area').classList.add('hidden');
             try {
                 if (!canReuseSession) {
-                    const session = await axios.post('/api/session', { email, password });
+                    const session = await api.post('/api/session', { email, password });
                     accountAccessToken = session.data.access_token;
                     accountAccessTokenEmail = normalizeEmailInput(session.data.email || email);
                     passwordInput.value = '';
                 }
-                const res = await axios.post('/api/query', {}, { headers: { Authorization: `Bearer ${accountAccessToken}` } });
+                const res = await api.post('/api/query', {}, { headers: { Authorization: `Bearer ${accountAccessToken}` } });
                 document.getElementById('skeleton-grid').classList.add('hidden');
                 if (res.data.status === 'success') {
                     const logs = Array.isArray(res.data.data) ? res.data.data : [];

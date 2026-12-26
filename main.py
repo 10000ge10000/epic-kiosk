@@ -1,8 +1,9 @@
 import os
 import time
+import tomllib
+import math
 import asyncio
 import json
-import sqlite3
 import redis
 import shutil
 import httpx
@@ -12,17 +13,19 @@ import ipaddress
 import uuid
 from pathlib import Path
 from urllib.parse import quote
-from contextlib import closing, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, Request, Header, HTTPException
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, field_validator
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from app.alerts import run_alert_checks
+from app.alerts import WORKER_STALL_SECONDS, evaluate_conditions, run_alert_checks
+from app.queue_ops import DEPLOY_PAUSE, release_owned
+from app.safety import free_offer, redact_message
 from app.utils import cleanup_debug_artifacts, cleanup_old_logs
 from app.secure_store import (
     CredentialCipher,
@@ -42,7 +45,6 @@ from app.secure_store import (
     issue_account_token,
     normalize_email,
     read_secret,
-    record_game_result,
     retry_uncompleted_cycle_assignments,
     cycle_progress,
     safe_profile_path,
@@ -57,7 +59,25 @@ from app.secure_store import (
 # 完整内部 API 契约发布出去（这些端点虽有 token 保护，但没有公布 schema 的必要）。
 # 本地调试可用 EXPOSE_DOCS=1 临时打开。
 _EXPOSE_DOCS = os.getenv("EXPOSE_DOCS", "0") == "1"
+with Path(__file__).with_name("pyproject.toml").open("rb") as metadata:
+    APP_VERSION = tomllib.load(metadata)["project"]["version"]
+
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if ENABLE_APSCHEDULER and not scheduler.running:
+        scheduler.start()
+    try:
+        yield
+    finally:
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+
+
 app = FastAPI(
+    version=APP_VERSION,
+    lifespan=lifespan,
     docs_url="/docs" if _EXPOSE_DOCS else None,
     redoc_url="/redoc" if _EXPOSE_DOCS else None,
     openapi_url="/openapi.json" if _EXPOSE_DOCS else None,
@@ -87,7 +107,6 @@ os.makedirs(IMAGES_DIR, exist_ok=True)
 app.mount("/images", StaticFiles(directory=IMAGES_DIR), name="images")
 MANUAL_LOGIN_DIR = os.path.join(DATA_DIR, "manual_login")
 os.makedirs(MANUAL_LOGIN_DIR, exist_ok=True)
-app.mount("/manual_login", StaticFiles(directory=MANUAL_LOGIN_DIR), name="manual_login")
 
 DB_PATH = os.path.join(DATA_DIR, "kiosk.db")
 INTERNAL_API_TOKEN = read_secret("INTERNAL_API_TOKEN", "INTERNAL_API_TOKEN_FILE")
@@ -129,7 +148,10 @@ API_READ_RATE_PER_MINUTE = max(1, int(os.getenv("API_READ_RATE_PER_MINUTE", "120
 
 # 2. Redis
 redis_host = os.getenv("REDIS_HOST", "localhost")
-r = redis.Redis(host=redis_host, port=6379, decode_responses=True)
+r = redis.Redis(
+    host=redis_host, port=6379, decode_responses=True,
+    socket_connect_timeout=1.5, socket_timeout=2, retry=redis.retry.Retry(redis.backoff.NoBackoff(), 0),
+)
 
 def init_db():
     ensure_schema(DB_PATH)
@@ -236,13 +258,14 @@ def _enqueue_task(run_id: str, email: str) -> bool:
     """Atomically deduplicate queued/running work for one account."""
     ref = account_ref(email)
     lock_key = f"task_lock:{ref}"
-    if not r.set(lock_key, "queued", nx=True, ex=TASK_LOCK_SECONDS):
+    if not r.set(lock_key, run_id, nx=True, ex=TASK_LOCK_SECONDS):
         return False
     try:
         r.rpush("task_queue", json.dumps({"run_id": run_id}, ensure_ascii=True))
         return True
     except Exception:
-        r.delete(lock_key)
+        with suppress(redis.RedisError):
+            release_owned(r, lock_key, run_id)
         raise
 
 # --- 🛡️ 防滥用中间件 (多层防护) ---
@@ -262,6 +285,7 @@ async def anti_abuse_middleware(request: Request, call_next):
         "/api/system_stats",
         "/api/free_games",
         "/api/admin/metrics",
+        "/api/admin/health",
         "/api/admin/unban",
         "/api/active_task/logs",
     }:
@@ -270,6 +294,21 @@ async def anti_abuse_middleware(request: Request, call_next):
             content={"status": "maintenance", "msg": "系统维护中，请稍后重试"},
         )
 
+    try:
+        limited = await asyncio.to_thread(_rate_limit, request) if path.startswith("/api/") else None
+        response = limited or await call_next(request)
+    except redis.RedisError:
+        response = JSONResponse(
+            status_code=503, content={"status": "degraded", "msg": "任务服务暂不可用，请稍后再试"}
+        )
+    if path.startswith(("/api/", "/manual-login/", "/manual_login/", "/health/")):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+def _rate_limit(request: Request):
+    path = request.url.path.lower()
     # 未鉴权的读接口也要有节流。/api/system_stats 会跑 5 条 SQL，
     # 线上单 IP 已经打进去 7554 次，而此前限流只覆盖下面两个写入口。
     # 读接口用宽松得多的配额，只挡住明显的滥用。
@@ -353,8 +392,7 @@ async def anti_abuse_middleware(request: Request, call_next):
                     content={"status": "rate_limited", "msg": "⏳ 操作过于频繁，请 1 小时后重试"}
                 )
 
-    response = await call_next(request)
-    return response
+    return None
 
 
 # --- Public crawler metadata endpoints ---
@@ -435,6 +473,11 @@ def _perform_physical_delete(email: str) -> str:
     if not account:
         raise KeyError("Account does not exist")
 
+    with connect(DB_PATH) as conn:
+        if conn.execute(
+            "SELECT 1 FROM task_runs WHERE email=? AND state='running' LIMIT 1", (email,)
+        ).fetchone():
+            raise HTTPException(status_code=409, detail="正在执行任务，请结束后再停止托管")
     profile_id = account["profile_id"] or ""
     if profile_id:
         target_dir = safe_profile_path(USER_DATA_DIR, profile_id)
@@ -445,7 +488,8 @@ def _perform_physical_delete(email: str) -> str:
 
     delete_account_record(DB_PATH, email)
     ref = account_ref(email)
-    r.delete(f"task_lock:{ref}", f"retry_pending:{ref}")
+    with suppress(redis.RedisError):
+        r.delete(f"task_lock:{ref}")
     return "账号记录和浏览器登录态已删除"
 
 # --- API 接口 ---
@@ -470,6 +514,7 @@ async def health_live():
 @app.get("/health/version")
 async def health_version():
     return {
+        "version": APP_VERSION,
         "git_sha": os.getenv("GIT_SHA", "unknown"),
         "build_time": os.getenv("BUILD_TIME", "unknown"),
     }
@@ -518,8 +563,14 @@ def deposit(account: Account, request: Request):
     cipher = get_cipher()
 
     # 出口全部不可用时入队只会必败，直接告诉用户。
+    if r.exists(DEPLOY_PAUSE):
+        return {"status": "degraded", "msg": "服务更新中，请稍后再试"}
     if r.exists(PROXY_BREAKER_KEY):
         return {"status": "degraded", "msg": "⚠️ 网络出口暂时不可用，领取已暂停，请稍后再试"}
+
+    age = _heartbeat_age()
+    if age is None or age > WORKER_STALL_SECONDS:
+        return {"status": "degraded", "msg": "任务服务离线，请稍后再试"}
 
     # 1. 检查是否正在处理中
     if r.exists(f"task_lock:{account_ref(email)}"):
@@ -527,7 +578,11 @@ def deposit(account: Account, request: Request):
 
     # 2. 如果是已存储账号，验证密码
     row = get_account(DB_PATH, email)
-    if row and not verify_account_password(DB_PATH, cipher, email, password):
+    try:
+        authorized = not row or verify_account_password(DB_PATH, cipher, email, password)
+    except CredentialError:
+        authorized = False
+    if not authorized:
         return {"status": "auth_failed", "msg": "❌ 密码错误，无法操作此账号"}
 
     # 3. 记录 IP 提交的账号（用于检测恶意刷量）
@@ -549,7 +604,13 @@ def deposit(account: Account, request: Request):
     run_id, access_token = create_task_run(
         DB_PATH, cipher, email, "verify", password=password
     )
-    if not _enqueue_task(run_id, email):
+    try:
+        enqueued = _enqueue_task(run_id, email)
+    except redis.RedisError:
+        update_task(DB_PATH, run_id, state="failed", error_type="queue_unavailable",
+                    expected_state="queued")
+        raise
+    if not enqueued:
         update_task(DB_PATH, run_id, state="failed", error_type="duplicate_task")
         return {"status": "busy", "msg": "⏳ 该账号有任务正在执行中，请稍后再试"}
     return {
@@ -559,10 +620,35 @@ def deposit(account: Account, request: Request):
         "access_token": access_token,
     }
 
-@app.get("/manual-login/{session_id}", response_class=HTMLResponse)
-async def manual_login_page(request: Request, session_id: str):
-    if not r.exists(f"manual_login:owner:{session_id}"):
+def _require_manual_session(session_id: str) -> None:
+    if (
+        not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", session_id)
+        or not r.exists(f"manual_login:owner:{session_id}")
+    ):
         raise HTTPException(status_code=404, detail="人工登录会话不存在或已过期")
+    raw = r.get(f"manual_login:status:{session_id}")
+    if not raw:
+        raise HTTPException(status_code=404, detail="人工登录会话不存在或已过期")
+    try:
+        state = json.loads(raw)["status"]
+    except (TypeError, KeyError, ValueError):
+        state = None
+    if state not in {"starting", "waiting", "ready"}:
+        raise HTTPException(status_code=404, detail="人工登录会话已结束")
+
+
+@app.get("/manual_login/{session_id}.jpg")
+def manual_login_image(session_id: str):
+    _require_manual_session(session_id)
+    path = Path(MANUAL_LOGIN_DIR) / f"{session_id}.jpg"
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(status_code=404, detail="画面暂不可用")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/manual-login/{session_id}", response_class=HTMLResponse)
+def manual_login_page(request: Request, session_id: str):
+    _require_manual_session(session_id)
     return templates.TemplateResponse(
         request, "manual_login.html", {"session_id": session_id}
     )
@@ -570,18 +656,22 @@ async def manual_login_page(request: Request, session_id: str):
 
 @app.get("/api/manual_login/status/{session_id}")
 def manual_login_status(session_id: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", session_id) or not r.exists(
+        f"manual_login:owner:{session_id}"
+    ):
+        raise HTTPException(status_code=404, detail="人工登录会话不存在或已过期")
     raw = r.get(f"manual_login:status:{session_id}")
     if not raw:
         return {"status": "waiting", "msg": "等待远程浏览器启动..."}
-    with suppress(ValueError, TypeError):
-        return json.loads(raw)
+    with suppress(ValueError, TypeError, KeyError):
+        data = json.loads(raw)
+        return {"status": data["status"], "msg": redact_message(data["msg"])}
     return {"status": "waiting", "msg": "等待远程浏览器启动..."}
 
 
 @app.post("/api/manual_login/control")
 def manual_login_control(cmd: ManualLoginControl):
-    if not r.exists(f"manual_login:owner:{cmd.session_id}"):
-        raise HTTPException(status_code=404, detail="人工登录会话不存在或已过期")
+    _require_manual_session(cmd.session_id)
     payload = cmd.model_dump(exclude_none=True)
     r.rpush(f"manual_login:control:{cmd.session_id}", json.dumps(payload, ensure_ascii=False))
     r.expire(f"manual_login:control:{cmd.session_id}", 1800)
@@ -600,16 +690,11 @@ def delete_account(authorization: str | None = Header(default=None)):
         raise HTTPException(status_code=404, detail="Account does not exist") from exc
     return {"status": "success", "msg": msg}
 
-# Worker 专用的核弹接口（无需密码，直接销毁）
+# 保留旧路由的鉴权响应，但拒绝自动删除。删除须由账号持有人明确发起。
 @app.post("/api/nuke_account")
 def nuke_account(req: NukeRequest, authorization: str | None = Header(default=None)):
     _require_internal_token(authorization)
-    print(f"Worker requested invalid-account deletion: account={account_ref(req.email)}")
-    try:
-        msg = _perform_physical_delete(req.email)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Account does not exist") from exc
-    return {"status": "success", "msg": msg}
+    raise HTTPException(status_code=410, detail="Automatic account deletion is disabled")
 
 
 @app.post("/api/admin/unban")
@@ -690,15 +775,10 @@ def admin_metrics(authorization: str | None = Header(default=None)):
         with suppress(ValueError, TypeError):
             warp_summary = json.loads(raw_summary)
 
-    heartbeat = r.get("worker:heartbeat")
-    try:
-        heartbeat_age = (
-            max(0, int(datetime.now().timestamp() - float(heartbeat))) if heartbeat else None
-        )
-    except (TypeError, ValueError):
-        heartbeat_age = None
+    heartbeat_age = _heartbeat_age()
     disk = shutil.disk_usage(DATA_DIR)
     disk_percent = round(disk.used * 100 / disk.total, 2) if disk.total else 0
+
     return {
         "queue": {
             "ready": r.llen("task_queue"),
@@ -719,44 +799,35 @@ async def get_status(email: str):
     raise HTTPException(status_code=410, detail="Use /api/tasks/{task_id}")
 
 
+def _public_activity(raw, field: str) -> dict | None:
+    """公开面板只允许返回时间、模式和耗时，不返回稳定账号标识或原始日志。"""
+    try:
+        data = json.loads(raw)
+        stamp = int(data[field])
+        age = time.time() - stamp
+        if not 0 <= age <= (TASK_LOCK_SECONDS if field == "started_at" else 86400):
+            return None
+        info = {field: stamp, "mode": "verify" if data.get("mode") == "verify" else "claim"}
+        if field == "finished_at":
+            duration = float(data.get("duration_seconds", 0))
+            if math.isfinite(duration) and 0 <= duration <= TASK_LOCK_SECONDS:
+                info["duration_seconds"] = round(duration, 1)
+        return info
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return None
+
+
 @app.get("/api/active_task/logs")
 def get_active_task_logs():
-    raw_info = r.get("active_task:info")
-    raw_last = r.get("last_task:info")
-
-    active_info = None
-    if raw_info:
-        try:
-            active_info = json.loads(raw_info if isinstance(raw_info, str) else raw_info.decode("utf-8"))
-            if time.time() - active_info.get("started_at", 0) > TASK_LOCK_SECONDS:
-                active_info = None
-        except Exception:
-            active_info = None
-
-    last_info = None
-    if raw_last:
-        try:
-            last_info = json.loads(raw_last if isinstance(raw_last, str) else raw_last.decode("utf-8"))
-        except Exception:
-            last_info = None
-
-    raw_logs = r.lrange("active_task:logs", 0, -1) or []
-    logs = [l.decode("utf-8") if isinstance(l, bytes) else l for l in raw_logs]
-
-    if active_info:
-        return {
-            "active": True,
-            "task": active_info,
-            "last_task": last_info,
-            "logs": logs,
-        }
+    active = _public_activity(r.get("active_task:info"), "started_at")
+    last = _public_activity(r.get("last_task:info"), "finished_at")
     return {
-        "active": False,
-        "task": None,
-        "last_task": last_info,
-        "system_status": "standby",
-        "msg": "系统待机中。所有周免任务均已完成，等待下一次周期调度。",
-        "logs": logs,
+        "active": active is not None,
+        "task": active,
+        "last_task": last,
+        "system_status": "running" if active else "standby",
+        "msg": "正在处理任务" if active else "系统待机中，当前没有正在执行的任务。",
+        "logs": [],
     }
 
 
@@ -784,13 +855,13 @@ def get_task(task_id: str, authorization: str | None = Header(default=None)):
             )
         ]
     raw_logs = r.lrange(f"task:{task_id}:logs", 0, -1) or []
-    logs = [l.decode("utf-8") if isinstance(l, bytes) else l for l in raw_logs]
+    logs = [redact_message(line.decode() if isinstance(line, bytes) else line) for line in raw_logs]
     return {
         "status": row["state"],
-        "msg": row["status_message"] or "Waiting...",
+        "msg": redact_message(row["status_message"] or "等待处理"),
         "result": row["state"],
         "error_type": row["error_type"],
-        "hint": row["hint"],
+        "hint": redact_message(row["hint"]) if row["hint"] else None,
         "created_at": row["created_at"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
@@ -862,28 +933,31 @@ def report_game(log: GameLog, authorization: str | None = Header(default=None)):
     _require_internal_token(authorization)
     with connect(DB_PATH) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        # 只同步 Worker 已写入的证据，重复上报不能把历史记录反推成已领取。
+        evidence = conn.execute(
+            """SELECT 1 FROM task_runs t JOIN task_game_results g ON t.run_id=g.run_id
+               JOIN accounts a ON a.email=t.email
+               WHERE t.run_id=? AND t.email=? AND t.mode='claim'
+                 AND t.state IN ('running','succeeded') AND g.game_title=?
+                 AND g.status IN ('claimed','owned')""",
+            (log.run_id, log.email, log.game_title),
+        ).fetchone()
+        if not evidence:
+            raise HTTPException(status_code=409, detail="Missing confirmed game result")
         existing = conn.execute(
-            "SELECT id FROM logs WHERE email=? AND game_title=?",
+            "SELECT 1 FROM logs WHERE email=? AND game_title=? LIMIT 1",
             (log.email, log.game_title),
         ).fetchone()
-        if not existing:
-            now = datetime.now().strftime("%Y-%m-%d %H:%M")
-            conn.execute(
-                "INSERT INTO logs (email, game_title, image_url, claim_time) VALUES (?, ?, ?, ?)",
-                (log.email, log.game_title, log.image_filename, now),
-            )
-    if existing:
-        if log.run_id:
-            record_game_result(
-                DB_PATH, log.run_id, log.game_title, "owned", overwrite=False
-            )
-        return {"status": "skipped", "msg": "Already recorded"}
-    r.set(f"last_game:{account_ref(log.email)}", log.game_title, ex=600)
-    if log.run_id:
-        record_game_result(
-            DB_PATH, log.run_id, log.game_title, "claimed", overwrite=False
+        if existing:
+            return {"status": "skipped", "msg": "Already recorded"}
+        conn.execute(
+            "INSERT INTO logs (email, game_title, image_url, claim_time) VALUES (?, ?, ?, ?)",
+            (log.email, log.game_title, log.image_filename, datetime.now().strftime("%Y-%m-%d %H:%M")),
         )
+    with suppress(redis.RedisError):
+        r.set(f"last_game:{account_ref(log.email)}", log.game_title, ex=600)
     return {"status": "recorded"}
+
 
 # --- 周免周期调度 ---
 
@@ -907,6 +981,8 @@ async def refresh_promotion_cycle() -> None:
     ):
         return
     try:
+        if r.exists(DEPLOY_PAUSE):
+            return
         samples = await _fetch_current_free_game_samples()
         if not samples:
             print("Promotion refresh skipped: no reliable current promotion response")
@@ -926,6 +1002,8 @@ async def refresh_promotion_cycle() -> None:
         ends_at = sorted(game["promotion_end"] for game in candidate if game.get("promotion_end"))
         if ends_at:
             r.set(PROMOTION_ENDS_AT_KEY, ends_at[0], ex=8 * 86400)
+        elif changed:
+            r.delete(PROMOTION_ENDS_AT_KEY)
         obsolete = cancel_obsolete_scheduled_runs(DB_PATH, cycle_id)
         for run_id in obsolete:
             r.zrem(SCHEDULED_TASK_QUEUE, _scheduled_payload(run_id))
@@ -968,8 +1046,7 @@ async def refresh_promotion_cycle() -> None:
     except Exception as exc:
         print(f"Promotion refresh failed: type={type(exc).__name__}")
     finally:
-        if r.get(lock_key) == lock_value:
-            r.delete(lock_key)
+        release_owned(r, lock_key, lock_value)
 
 # --- WARP 出口健康探测与自愈 ---
 #
@@ -1131,8 +1208,7 @@ async def probe_warp_egresses() -> None:
     except Exception as exc:
         print(f"WARP probe failed: type={type(exc).__name__}")
     finally:
-        if r.get(lock_key) == lock_value:
-            r.delete(lock_key)
+        release_owned(r, lock_key, lock_value)
 
 
 # --- 孤儿浏览器 profile 与调试产物清理 ---
@@ -1160,10 +1236,10 @@ def _known_profile_ids() -> set[str]:
             ("accounts", "profile_id"),
             ("pending_credentials", "profile_id"),
         ):
-            with suppress(sqlite3.Error):
-                for row in conn.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL"):
-                    if row[0]:
-                        known.add(str(row[0]))
+            # 读取不完整时必须中止整次清理，防止把正在使用的目录当作孤儿。
+            for row in conn.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL"):
+                if row[0]:
+                    known.add(str(row[0]))
     return known
 
 
@@ -1175,7 +1251,7 @@ def sweep_orphan_profiles() -> None:
     try:
         # 有任务在跑就整轮跳过：此刻正在使用的 profile 不在任何"已知"集合的
         # 保证之内（run 期间 pending_credentials 可能已被清），宁可下次再扫。
-        if r.llen("task_queue") or r.keys("task_lock:*"):
+        if r.llen("task_queue") or next(r.scan_iter(match="task_lock:*", count=50), None):
             print("Profile sweep skipped: tasks in flight")
             return
 
@@ -1232,8 +1308,7 @@ def sweep_orphan_profiles() -> None:
     except Exception as exc:
         print(f"Profile sweep failed: type={type(exc).__name__}")
     finally:
-        if r.get(lock_key) == lock_value:
-            r.delete(lock_key)
+        release_owned(r, lock_key, lock_value)
 
 
 # --- WARP 实例定期轮转回收 ---
@@ -1261,7 +1336,7 @@ async def recycle_warp_egress() -> None:
     try:
         # 有任务在跑就跳过这一轮。回收是预防性的，没必要跟正在领取的任务抢出口；
         # 下一轮（默认 6 小时后）再做。
-        if r.llen("task_queue") or r.keys("task_lock:*"):
+        if r.llen("task_queue") or next(r.scan_iter(match="task_lock:*", count=50), None):
             print("WARP recycle skipped: tasks in flight")
             return
 
@@ -1288,8 +1363,7 @@ async def recycle_warp_egress() -> None:
     except Exception as exc:
         print(f"WARP recycle failed: type={type(exc).__name__}")
     finally:
-        if r.get(lock_key) == lock_value:
-            r.delete(lock_key)
+        release_owned(r, lock_key, lock_value)
 
 
 scheduler = AsyncIOScheduler()
@@ -1335,43 +1409,38 @@ scheduler.add_job(
     coalesce=True,
 )
 
-@app.on_event("startup")
-async def start_scheduler():
-    if not ENABLE_APSCHEDULER:
-        print("⏸️ APScheduler 未启用，跳过自动调度")
-        return
-    if not scheduler.running:
-        scheduler.start()
-
-@app.on_event("shutdown")
-async def stop_scheduler():
-    if scheduler.running:
-        scheduler.shutdown(wait=False)
-
 # --- 📊 系统状态与免费游戏 API ---
 
 def _cycle_progress_snapshot() -> dict | None:
-    progress = cycle_progress(DB_PATH)
+    progress = cycle_progress(DB_PATH, details=True)
     if progress is None:
         return None
     return {**progress, "ends_at": r.get(PROMOTION_ENDS_AT_KEY)}
 
 
+def _heartbeat_age() -> int | None:
+    try:
+        age = time.time() - float(r.get("worker:heartbeat"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(0, int(age)) if math.isfinite(age) and age >= -5 else None
+
+
 def _alert_snapshot() -> dict:
-    heartbeat = r.get("worker:heartbeat")
-    with connect(DB_PATH) as conn:
+    # 只有已确认的领取任务能刷新该时间。用户验证成功不能掩盖领取服务停滞。
+    with closing(connect(DB_PATH)) as conn:
         last_success_age = conn.execute(
             """
-            SELECT CAST((julianday('now') - julianday(MAX(finished_at))) * 86400 AS INTEGER)
-            FROM task_runs WHERE state='succeeded'
+            SELECT CAST((julianday('now') - julianday(MAX(t.finished_at))) * 86400 AS INTEGER)
+            FROM task_runs t WHERE t.state='succeeded' AND t.mode='claim'
+              AND EXISTS (SELECT 1 FROM task_game_results g
+                          WHERE g.run_id=t.run_id AND g.status IN ('claimed','owned'))
             """
         ).fetchone()[0]
     return {
         "proxy_breaker_open": bool(r.exists(PROXY_BREAKER_KEY)),
-        "heartbeat_age_seconds": (
-            max(0, int(time.time() - float(heartbeat))) if heartbeat else None
-        ),
-        "last_success_age_seconds": last_success_age,
+        "heartbeat_age_seconds": _heartbeat_age(),
+        "last_success_age_seconds": max(0, last_success_age) if last_success_age is not None else None,
         "cycle_progress": _cycle_progress_snapshot(),
     }
 
@@ -1406,68 +1475,32 @@ def get_system_stats():
     - 累计领取数量
     - 系统运行时间
     """
-    conn = connect(DB_PATH)
-    c = conn.cursor()
-
-    # 托管账号总数（数据库记录 + 偏移量）
-    c.execute("SELECT COUNT(*) FROM accounts")
-    total_accounts = c.fetchone()[0] + ACCOUNT_TOTAL_OFFSET
-
-    # 已验证账号数（数据库记录 + 偏移量）
-    c.execute("""
-        SELECT COUNT(DISTINCT l.email)
-        FROM logs l
-        INNER JOIN accounts a ON l.email = a.email
-    """)
-    verified_accounts = c.fetchone()[0] + ACCOUNT_VERIFIED_OFFSET
-
-    # 待验证账号数（数据库记录 + 偏移量）
-    pending_accounts = total_accounts - verified_accounts
-
-    # 今日领取数量
-    today = datetime.now().strftime("%Y-%m-%d")
-    c.execute("SELECT COUNT(*) FROM logs WHERE claim_time LIKE ?", (f"{today}%",))
-    today_claims = c.fetchone()[0]
-
-    # 累计领取数量（数据库记录 + 历史偏移量补偿）
-    c.execute("SELECT COUNT(*) FROM logs")
-    total_claims = c.fetchone()[0] + CLAIM_HISTORY_OFFSET
-
-    processing_count = c.execute(
-        "SELECT COUNT(*) FROM task_runs WHERE state IN ('queued', 'running', 'deferred')"
-    ).fetchone()[0]
-    oldest_active = c.execute(
-        """
-        SELECT CAST((julianday('now') - julianday(MIN(created_at))) * 86400 AS INTEGER)
-        FROM task_runs
-        WHERE state IN ('queued', 'running', 'deferred')
-        """
-    ).fetchone()[0]
-    last_success_age = c.execute(
-        """
-        SELECT CAST((julianday('now') - julianday(MAX(finished_at))) * 86400 AS INTEGER)
-        FROM task_runs
-        WHERE state='succeeded'
-        """
-    ).fetchone()[0]
-    conn.close()
-
+    with closing(connect(DB_PATH)) as conn:
+        total_accounts = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] + ACCOUNT_TOTAL_OFFSET
+        verified_accounts = conn.execute("""
+            SELECT COUNT(DISTINCT l.email) FROM logs l INNER JOIN accounts a ON l.email=a.email
+        """).fetchone()[0] + ACCOUNT_VERIFIED_OFFSET
+        pending_accounts = max(0, total_accounts - verified_accounts)
+        today = datetime.now().strftime("%Y-%m-%d")
+        today_claims, total_claims = conn.execute(
+            "SELECT COUNT(CASE WHEN claim_time LIKE ? THEN 1 END), COUNT(*) FROM logs",
+            (f"{today}%",),
+        ).fetchone()
+        total_claims += CLAIM_HISTORY_OFFSET
+        processing_count, oldest_active = conn.execute(
+            """
+            SELECT COUNT(*), CAST((julianday('now') - julianday(
+                MIN(CASE WHEN state<>'deferred' THEN updated_at END))) * 86400 AS INTEGER)
+            FROM task_runs WHERE state IN ('queued', 'running', 'deferred')
+            """
+        ).fetchone()
     queue_length = r.llen("task_queue")
-
-    # worker 是否还活着。此前前端只要这个接口返回 200 就点亮"服务状态正常"绿灯，
-    # worker 挂掉时页面依然全绿、用户照常提交、任务永远躺在队列里。
-    heartbeat = r.get("worker:heartbeat")
-    try:
-        heartbeat_age = (
-            max(0, int(datetime.now().timestamp() - float(heartbeat))) if heartbeat else None
-        )
-    except (TypeError, ValueError):
-        heartbeat_age = None
-
+    snapshot = _alert_snapshot()
+    conditions = evaluate_conditions(snapshot)
     warp_healthy = warp_total = None
     raw_summary = r.get("warp:health:summary")
     if raw_summary:
-        with suppress(ValueError, TypeError):
+        with suppress(ValueError, TypeError, AttributeError):
             summary = json.loads(raw_summary)
             warp_healthy, warp_total = summary.get("healthy"), summary.get("total")
 
@@ -1480,12 +1513,14 @@ def get_system_stats():
         "queue_length": queue_length,
         "processing_count": processing_count,
         "oldest_active_seconds": oldest_active,
-        "worker_heartbeat_age_seconds": heartbeat_age,
+        "worker_heartbeat_age_seconds": snapshot["heartbeat_age_seconds"],
         "warp_healthy": warp_healthy,
         "warp_total": warp_total,
-        "proxy_breaker_open": bool(r.exists(PROXY_BREAKER_KEY)),
-        "last_success_age_seconds": last_success_age,
-        "cycle_progress": _cycle_progress_snapshot(),
+        "proxy_breaker_open": snapshot["proxy_breaker_open"],
+        "deployment_paused": bool(r.exists(DEPLOY_PAUSE)),
+        "last_success_age_seconds": snapshot["last_success_age_seconds"],
+        "claim_stalled": conditions["zero_success"][0],
+        "cycle_progress": snapshot["cycle_progress"],
         "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     }
 
@@ -1493,17 +1528,7 @@ def _parse_current_free_games(data: dict) -> list[dict[str, str]]:
     games: list[dict[str, str]] = []
     elements = data.get("data", {}).get("Catalog", {}).get("searchStore", {}).get("elements", [])
     for item in elements:
-        promotions = item.get("promotions") or {}
-        active_offer = next(
-            (
-                promo
-                for group in promotions.get("promotionalOffers", [])
-                for promo in group.get("promotionalOffers", [])
-                if promo.get("discountSetting", {}).get("discountType") == "PERCENTAGE"
-                and promo.get("discountSetting", {}).get("discountPercentage") == 0
-            ),
-            None,
-        )
+        active_offer = free_offer(item)
         if not active_offer:
             continue
 
@@ -1580,16 +1605,25 @@ async def _fetch_current_free_game_samples() -> list[list[dict[str, str]]]:
 
 @app.get("/api/free_games")
 async def get_free_games():
-    cache_key = "cache:free_games"
-    cached = r.get(cache_key)
+    cache_key = "cache:free_games:v2"
+    cached = await asyncio.to_thread(r.get, cache_key)
     if cached:
-        return {"status": "success", "data": json.loads(cached), "cached": True}
+        with suppress(TypeError, ValueError, KeyError):
+            games = json.loads(cached)
+            if isinstance(games, list) and games and all(
+                datetime.fromisoformat(game["promotion_end"]) > datetime.now(timezone.utc)
+                for game in games
+            ):
+                return {"status": "success", "data": games, "cached": True}
     try:
         samples = await _fetch_current_free_game_samples()
         if not samples:
             raise ValueError("No reliable current promotion response")
         games = max(samples, key=len)
-        r.setex(cache_key, 3600, json.dumps(games, ensure_ascii=True))
+        now = datetime.now(timezone.utc)
+        earliest = min(datetime.fromisoformat(game["promotion_end"]) for game in games)
+        ttl = max(1, min(3600, int((earliest - now).total_seconds())))
+        await asyncio.to_thread(r.set, cache_key, json.dumps(games, ensure_ascii=True), ex=ttl)
         return {"status": "success", "data": games, "cached": False}
     except (httpx.HTTPError, ValueError) as exc:
         print(f"Free game fetch failed: type={type(exc).__name__}")

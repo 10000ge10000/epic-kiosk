@@ -16,13 +16,16 @@
 from __future__ import annotations
 from contextlib import suppress
 import os
-import re
 import sys
 from pathlib import Path
-from datetime import datetime
 from time import time
 from zoneinfo import ZoneInfo
 from loguru import logger
+
+if __package__:
+    from .safety import redact_message
+else:
+    from safety import redact_message
 
 
 LOG_RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "30"))
@@ -76,17 +79,12 @@ def cleanup_old_logs(log_dir: Path, retention_days: int = 30) -> int:
 
 
 def redact_record(record):
-    message = str(record["message"])
-    for value in (os.getenv("EPIC_EMAIL", ""), os.getenv("EPIC_PASSWORD", "")):
-        if value:
-            message = message.replace(value, "<redacted>")
-    message = re.sub(
-        r"(?i)(authorization|api[_-]?key|cookie|token)(\s*[:=]\s*)([^\s,;]+)",
-        r"\1\2<redacted>",
-        message,
+    record["message"] = redact_message(
+        record["message"], os.getenv("EPIC_EMAIL", ""), os.getenv("EPIC_PASSWORD", "")
     )
-    message = re.sub(r"\b[A-Za-z0-9_-]{80,}\b", "<token>", message)
-    record["message"] = message
+    # Loguru 对异常另行格式化，可能带出局部变量和未脱敏的响应正文。
+    if record.get("exception"):
+        record["exception"] = None
     return True
 
 
@@ -115,6 +113,8 @@ CONSOLE_KEYWORDS = [
     "按钮状态",
     "发现:",
     "GAME_RESULT:",
+    "VERIFY_RESULT:",
+    "FAILURE_SIGNATURE:",
     # 错误
     # 错误与安全拦截
     "错误",
@@ -211,6 +211,7 @@ def init_log(**sink_channel):
 
     # 控制台：使用过滤器，只显示关键日志
     logger.add(
+        diagnose=False,
         sink=sys.stdout,
         level="INFO",
         filter=console_filter,
@@ -228,6 +229,7 @@ def init_log(**sink_channel):
             error_log_file = log_dir / "error-{time:YYYY-MM-DD}.log"
 
             logger.add(
+                diagnose=False,
                 sink=str(error_log_file),
                 level="ERROR",
                 rotation="1 MB",
@@ -251,6 +253,7 @@ def init_log(**sink_channel):
             runtime_log_file = log_dir / "runtime-{time:YYYY-MM-DD}.log"
 
             logger.add(
+                diagnose=False,
                 sink=str(runtime_log_file),
                 level="INFO",
                 rotation="1 MB",

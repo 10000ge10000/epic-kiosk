@@ -100,10 +100,7 @@ def _apply_agentv_patch() -> None:
 
         def patched_init(self, page, agent_config):
             orig_init(self, page, agent_config)
-            # 优化等待 /checkcaptcha/ 结果的超时至 35 秒，避免多图题型超时
-            if hasattr(self, "config"):
-                self.config.RESPONSE_TIMEOUT = 35.0
-                self.config.EXECUTION_TIMEOUT = min(float(getattr(self.config, "EXECUTION_TIMEOUT", 60.0)), 60.0)
+            # 共享配置只读，局部上限在等待处生效。
             self._total_challenge_rounds = 0
             self._solve_attempt_count = 0
             import os
@@ -244,14 +241,13 @@ def _apply_agentv_patch() -> None:
             if self._total_challenge_rounds > 4:
                 logger.warning(f"⚠️ hCaptcha 超过最大允许轮数 ({self._total_challenge_rounds}>4)，检查弹窗状态")
                 if not await _is_challenge_active(self.page):
-                    logger.success("✅ 虽然达到轮数上限但挑战弹窗已闭合，判定挑战通过")
-                    return ChallengeSignal.SUCCESS
+                    logger.warning("未收到明确验证结果，停止并交由人工核对")
                 return ChallengeSignal.FAILURE
 
             # 1. 如果响应队列为空，执行答题流程
             try:
                 if self._captcha_response_queue.empty():
-                    exec_timeout = min(float(self.config.EXECUTION_TIMEOUT), 120.0)
+                    exec_timeout = min(float(self.config.EXECUTION_TIMEOUT), 60.0)
                     await asyncio.wait_for(self._solve_captcha(), timeout=exec_timeout)
             except asyncio.TimeoutError:
                 passed_cr = _consume_pass_response(self)
@@ -260,7 +256,7 @@ def _apply_agentv_patch() -> None:
                     _log_captcha_round(self, "pass")
                     self._cache_validated_captcha_response(passed_cr)
                     return ChallengeSignal.SUCCESS
-                logger.error(f"Challenge execution timed out ({self.config.EXECUTION_TIMEOUT}s)")
+                logger.error(f"Challenge execution timed out ({exec_timeout}s)")
                 _log_captcha_round(self, "exec_timeout")
                 if not await _is_challenge_active(self.page):
                     logger.warning("⚠️ 超时后弹窗已关闭但未收到 pass 响应，拒绝误判为成功")
@@ -303,9 +299,9 @@ def _apply_agentv_patch() -> None:
                         # 响应显示未通过，核验弹窗是否仍在
                         await asyncio.sleep(0.5)
                         if not await _is_challenge_active(self.page):
-                            logger.success("✅ 响应未标 pass 但挑战弹窗已闭合，判定挑战通过")
-                            _log_captcha_round(self, "pass")
-                            return ChallengeSignal.SUCCESS
+                            logger.warning("验证响应未通过，已停止")
+                            _log_captcha_round(self, "fail")
+                            return ChallengeSignal.FAILURE
                         if self.config.RETRY_ON_FAILURE and self._total_challenge_rounds < 4:
                             logger.warning("hCaptcha 挑战未通过，尝试下一轮策略...")
                             _log_captcha_round(self, "fail")
@@ -327,21 +323,16 @@ def _apply_agentv_patch() -> None:
                     if not self._captcha_response_queue.empty():
                         continue
                     if not await _is_challenge_active(self.page):
-                        logger.success("✅ 检测到验证码挑战弹窗已关闭，判定挑战成功放行！")
-                        _log_captcha_round(self, "pass")
-                        return ChallengeSignal.SUCCESS
+                        logger.warning("验证窗口关闭，尚未确认结果")
+                        _log_captcha_round(self, "response_timeout")
+                        return ChallengeSignal.RESPONSE_TIMEOUT
 
                 await asyncio.sleep(0.5)
 
-            # 超时兜底：如果此时弹窗已闭合，判定为成功
-            if not await _is_challenge_active(self.page):
-                logger.success("✅ 等待响应超时但挑战弹窗已关闭，判定挑战成功放行")
-                _log_captcha_round(self, "pass")
-                return ChallengeSignal.SUCCESS
-
+            # 页面消失不表示验证通过。响应超时与执行超时分开统计。
             logger.error(f"等待验证码响应超时 ({response_timeout}s)")
-            _log_captcha_round(self, "timeout")
-            return ChallengeSignal.EXECUTION_TIMEOUT
+            _log_captcha_round(self, "response_timeout")
+            return ChallengeSignal.RESPONSE_TIMEOUT
 
         # 深度增强：修复 RoboticArm 提交按钮点击缺陷与抛出 ValueError 导致 refresh_challenge 的致命 Bug
         from hcaptcha_challenger.agent.challenger import RoboticArm

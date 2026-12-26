@@ -18,12 +18,12 @@ Epic Kiosk 是一个基于 Docker 的 Epic Games 每周免费游戏自动领取�
 ## 特性
 
 - **多账号托管**：在 Web 控制台提交 Epic 邮箱和密码，后续由 Worker 自动处理登录与领取。
-- **高可用验证码处理**：支持以 **Google Gemini 3.5 Flash Lite** 作为主力模型（毫秒级响应，平均 1.1s~1.5s），并由 **SiliconFlow**（GLM-4.5V / Kimi）提供自动熔断降级兜底，兼具极速破解与断网容灾能力。
+- **人工核对**。验证未确认、登录失效或价格不明时，系统会保留原有资料并提示人工处理。
 - **多游戏流程**：只有本周期全部周免均确认 `claimed/owned` 才会标记账号完成，失败项会延迟补跑。
 - **周期调度**：Web 每小时检查当前周免集合；新周期按 5 个账号一批、每批间隔 10 分钟；周期内新增账号会自动补排，同周期已完成账号不会重复领取。
 - **登录与领取分离**：托管账号时只验证登录并保存账号，实际领取由后续周免周期任务执行。
-- **多 WARP 出口**：单个 `epic-warp` 容器提供 10 个内部 WARP 实例，Worker 按账号稳定分配代理出口。
-- **Docker 部署**：`web`、`worker`、`redis`、`warp` 四个服务通过 Docker Compose 本地构建和运行。
+- **运行状态**。面板展示调度器心跳、队列和当前周期的完成情况。
+- **Docker 部署**。核心服务为 Web、Worker 和 Redis，外部依赖需按实例配置。
 
 ## 快速开始
 
@@ -34,39 +34,43 @@ Epic Kiosk 是一个基于 Docker 的 Epic Games 每周免费游戏自动领取�
 ```bash
 git clone https://github.com/10000ge10000/epic-kiosk.git
 cd epic-kiosk
-cp .env.example .env
+test -e .env || cp .env.example .env
 nano .env
 ```
 
-创建仓库外 Secret 目录和文件：
+仅首次安装时创建仓库外的 Secret 文件。已有实例请直接阅读[升级](#升级)，覆盖原凭据密钥将导致已保存的账号无法解密。
 
 ```bash
 sudo install -d -m 0700 -o 1002 -g 1002 /etc/epic-kiosk/secrets
-sudo install -m 0600 -o 1002 -g 1002 /dev/null /etc/epic-kiosk/secrets/captcha_gemini_api_key
-sudo install -m 0600 -o 1002 -g 1002 /dev/null /etc/epic-kiosk/secrets/captcha_siliconflow_api_key
+for file in captcha_gemini_api_key captcha_siliconflow_api_key captcha_nvidia_api_key; do
+    target="/etc/epic-kiosk/secrets/$file"
+    sudo test -e "$target" || sudo install -m 0600 -o 1002 -g 1002 /dev/null "$target"
+done
 sudo nano /etc/epic-kiosk/secrets/captcha_gemini_api_key
 sudo nano /etc/epic-kiosk/secrets/captcha_siliconflow_api_key
 ```
 
-生成内部接口令牌和 Fernet 凭据密钥：
+请确认内部令牌与凭据密钥尚未创建，再执行以下首次初始化命令。
 
 ```bash
-openssl rand -hex 32 | sudo tee /etc/epic-kiosk/secrets/internal_api_token >/dev/null
-openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' | sudo tee /etc/epic-kiosk/secrets/epic_credential_keys >/dev/null
+sudo test -s /etc/epic-kiosk/secrets/internal_api_token || openssl rand -hex 32 | sudo tee /etc/epic-kiosk/secrets/internal_api_token >/dev/null
+sudo test -s /etc/epic-kiosk/secrets/epic_credential_keys || openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' | sudo tee /etc/epic-kiosk/secrets/epic_credential_keys >/dev/null
 sudo chown 1002:1002 /etc/epic-kiosk/secrets/*
 sudo chmod 0600 /etc/epic-kiosk/secrets/*
 ```
 
-启动服务：
+确认 Compose 引用的外部网络已经存在。默认配置只监听服务器回环地址。首次启动前准备应用数据目录并检查配置。
 
 ```bash
-docker compose up -d --build
+sudo install -d -o 1002 -g 1002 -m 0700 data data/images data/logs data/runtime data/user_data
+bash install.sh --check
+GIT_SHA="$(git rev-parse --short HEAD)" BUILD_TIME="$(date -u +%FT%TZ)" docker compose up -d --build --wait
 ```
 
-访问控制台：
+可在服务器本机检查控制台。其他设备应通过具有访问控制的 HTTPS 入口连接。
 
 ```text
-http://服务器IP:18000
+http://127.0.0.1:18000
 ```
 
 ### Linux 安装脚本
@@ -156,11 +160,10 @@ WARP 控制接口请求会显式绕过 `HTTP_PROXY` / `HTTPS_PROXY`，避免 Wor
 
 ### 任务恢复
 
-- 供应商失败：默认延迟 15/60 分钟重试；连续 3 次失败后熔断 10 分钟。
-- 验证码未解：默认 2 小时后补跑一次。
-- 网络超时：默认延迟 10 分钟重试，最多 2 次。
-- Cookie 失效：清理该账号浏览器 profile 后立即重试，默认 1 次。
-- 多游戏领取：成功游戏先入库，失败游戏进入一次延迟补跑。
+- 登录失败、会话失效及人工验证要求会保留账号和浏览器资料。请保留两步验证，必要时自行登录官方站点处理。
+- 临时网络错误会进入延迟队列。验证任务延迟时请保留当前页面，待验证通过后完成保存。
+- 价格、商品操作或入库状态不明确时请先核对官方游戏库。地区不可用的商品会单独标明。
+- 公开面板仅显示匿名进度，任务详情需要当前会话。最近成功时间只统计有入库证据的领取任务。
 
 ### 周免调度与账号状态
 
@@ -204,20 +207,25 @@ epic-kiosk/
 - 日志、截图、Issue、PR 中不要公开 API Key、Cookie、Token、Epic 密码或完整生产配置。
 - 对外开放 Web 控制台前，应额外配置反向代理访问控制、面板鉴权或防火墙白名单。
 
-## 升级
+## 验证与升级
 
-进入你的项目目录后执行：
-
-```bash
-git pull
-docker compose up -d --build
-```
-
-仅重建 Worker：
+使用 Python 3.12 或 3.13 的独立虚拟环境。轻量测试使用临时 SQLite 和内存 Redis，无需真实账号。新增测试若被本地忽略规则拦截，请在提交前确认文件名确实出现在 Git 中。
 
 ```bash
-docker compose build worker && docker compose up -d worker
+python3 -m pip install -r tests/requirements.txt
+python3 -m pytest -q tests
 ```
+
+升级前请确认工作区干净，保留原始数据和密钥的备份，并确保 Docker Compose 支持 `--wait`。已有运行实例可以使用以下命令。
+
+```bash
+git pull --ff-only
+./scripts/safe_deploy.sh
+```
+
+发布脚本保留当前 Web 和 Worker 镜像，构建候选版并运行断网测试。等待空闲超时会取消切换。切换后若容器健康检查、镜像或版本不匹配，会尝试回滚这两个服务。脚本不回滚数据库，升级涉及数据迁移时须单独制定恢复步骤。
+
+`/health/version` 显示应用版本、Git 提交及构建时间。`/health/ready` 检查 Web 所需的 Redis 和 SQLite。`/api/system_stats` 提供 Worker 心跳与本期进度，未完成的账号按状态分类。没有活动任务时面板显示待机。
 
 ## 故障排查
 

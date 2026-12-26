@@ -2,6 +2,7 @@
 # ============================================================
 
 set -Eeuo pipefail
+umask 077
 # Epic Kiosk - 自动驾驶领取系统（本地部署版）
 # ============================================================
 # GitHub: https://github.com/10000ge10000/epic-kiosk
@@ -176,7 +177,7 @@ clone_project() {
 
             if [[ "$update_code" =~ ^[Yy]$ ]]; then
                 cd "$PROJECT_DIR"
-                git pull origin main 2>/dev/null || print_warning "更新失败，继续使用现有代码"
+                git pull --ff-only origin main
             fi
         else
             # 目录不为空且不是 Git 项目，创建子目录
@@ -194,7 +195,7 @@ clone_project() {
 
         if [ -d "$PROJECT_DIR/.git" ]; then
             print_info "更新现有项目..."
-            cd "$PROJECT_DIR" && git pull origin main 2>/dev/null || print_warning "更新失败，继续使用现有代码"
+            cd "$PROJECT_DIR" && git pull --ff-only origin main
         else
             print_info "克隆项目..."
             git clone -b main https://github.com/10000ge10000/epic-kiosk.git "$PROJECT_DIR"
@@ -227,9 +228,14 @@ configure_api_key() {
     echo "   复制生成的密钥（通常以 sk- 开头）；通过分享链接注册认证后，双方可获得 16 元代金券"
     echo ""
 
-    # 检查 .env 是否已配置 API_KEY
+    # 重复安装优先保留现有密钥，不把秘密写回 .env。
+    if [[ -s /etc/epic-kiosk/secrets/captcha_siliconflow_api_key ]]; then
+        API_KEY=""
+        print_success "保留已有服务密钥"
+        return
+    fi
     if [ -f ".env" ]; then
-        current_key=$(grep -E "^API_KEY=" .env | head -1 | sed 's/API_KEY=//')
+        current_key=$(sed -n 's/^API_KEY=//p' .env | head -1)
         if [[ "$current_key" =~ ^sk- && "$current_key" != "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ]]; then
             print_success "已检测到现有 API Key"
             read -p "是否使用现有 Key? [Y/n]: " use_existing < /dev/tty
@@ -284,7 +290,13 @@ deploy_service() {
     if [ -f ".env" ]; then
         secret_dir="/etc/epic-kiosk/secrets"
         install -d -m 0700 "$secret_dir"
-        printf '%s' "$API_KEY" > "$secret_dir/captcha_siliconflow_api_key"
+        if [[ -n "$API_KEY" ]]; then
+            printf '%s' "$API_KEY" > "$secret_dir/captcha_siliconflow_api_key"
+        fi
+        # Compose 对已声明的可选文件同样会检查挂载源。未配置时只创建空文件。
+        if [[ ! -e "$secret_dir/captcha_gemini_api_key" ]]; then
+            touch "$secret_dir/captcha_gemini_api_key"
+        fi
         sed -i '/^API_KEY=/d' .env
         if [ ! -s "$secret_dir/captcha_nvidia_api_key" ]; then
             read -s -p "请输入 NVIDIA API Key: " nvidia_key < /dev/tty
@@ -296,8 +308,12 @@ deploy_service() {
         if [ ! -s "$secret_dir/epic_credential_keys" ]; then
             openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' > "$secret_dir/epic_credential_keys"
         fi
-        chown 1002:1002 "$secret_dir"/*
-        chmod 0600 "$secret_dir"/* .env
+        for file in internal_api_token epic_credential_keys captcha_gemini_api_key \
+                    captcha_siliconflow_api_key captcha_nvidia_api_key; do
+            chown 1002:1002 "$secret_dir/$file"
+            chmod 0600 "$secret_dir/$file"
+        done
+        chmod 0600 .env
         print_success "Secret 已写入 /etc/epic-kiosk/secrets"
     else
         print_error ".env 不存在且无法创建"
@@ -307,19 +323,20 @@ deploy_service() {
     # Web/worker 以固定 UID 1002 运行，宿主机持久化目录必须归该 UID 所有。
     install -d -o 1002 -g 1002 -m 0700 \
         data data/images data/logs data/runtime data/user_data
-    chown -R 1002:1002 data
-    find data -type d -exec chmod 0700 {} +
-    find data -type f -exec chmod 0600 {} +
-    # redis 容器里的 redis-server 以 uid 999 运行，上面的递归 chown 会把
-    # data/redis 一并改成 1002，导致重跑安装脚本直接打掉任务队列的持久化。
-    if [ -d data/redis ]; then
-        chown -R 999:999 data/redis
-        chmod 0700 data/redis
+    # 只准备本程序拥有的目录。保留现有 Redis 数据、账号文件及其权限。
+    if [[ ! -d data/redis ]]; then
+        install -d -o 999 -g 999 -m 0700 data/redis
     fi
 
     # 本地构建并启动（不拉取云端镜像）
     print_info "开始构建镜像（首次约需 5-10 分钟）..."
     print_info "正在构建 Web 服务..."
+    GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    if [[ "$GIT_SHA" != unknown ]] && ! git diff --quiet HEAD --; then
+        GIT_SHA="$GIT_SHA-dirty"
+    fi
+    BUILD_TIME="$(date -u +%FT%TZ)"
+    export GIT_SHA BUILD_TIME
     docker compose config --quiet
     docker compose build web
 
@@ -328,26 +345,16 @@ deploy_service() {
 
     # 启动服务
     print_info "启动服务..."
-    docker compose up -d
-
-    # 等待服务启动
-    print_info "等待服务启动..."
-    sleep 5
-
-    # 检查服务状态
-    if docker compose ps 2>/dev/null | grep -q "Up\|running"; then
-        print_success "服务启动成功"
-    else
-        print_warning "服务状态异常，查看日志..."
-        docker compose logs --tail 20
+    if ! docker compose up -d --wait --wait-timeout 180; then
+        print_error "容器启动或健康检查失败"
+        docker compose ps
+        return 1
     fi
+    print_success "所有核心服务已通过健康检查"
 }
 
 # 显示完成信息
 show_complete() {
-    # 只显示公网 IPv4 地址
-    PUBLIC_IP=$(curl -4 -s --connect-timeout 3 ifconfig.me 2>/dev/null)
-
     echo ""
     echo -e "${GREEN}============================================${NC}"
     echo -e "${GREEN}   部署完成！${NC}"
@@ -363,7 +370,7 @@ show_complete() {
     echo "  查看状态: cd $PROJECT_DIR && docker compose ps"
     echo "  查看日志: docker logs epic-worker -f"
     echo "  重启服务: cd $PROJECT_DIR && docker compose restart"
-    echo "  更新代码: cd $PROJECT_DIR && git pull && docker compose up -d --build"
+    echo "  更新代码: cd $PROJECT_DIR && git pull --ff-only && ./scripts/safe_deploy.sh"
     echo ""
     echo -e "${CYAN}相关链接:${NC}"
     echo "  公益站点: https://epic.910501.xyz/"
@@ -375,6 +382,18 @@ show_complete() {
 # 主函数
 main() {
     print_header
+    if [[ "${1:-}" == --check ]]; then
+        check_project_directory || { print_error "请在项目目录执行检查"; exit 2; }
+        docker compose version >/dev/null
+        if [[ -f .env ]]; then
+            docker compose config --quiet
+        else
+            docker compose --env-file .env.example config --quiet
+        fi
+        print_success "Compose 配置可解析，未启动服务或写入密钥"
+        return 0
+    fi
+    [[ $# -eq 0 ]] || { print_error "仅支持 --check 或无参数安装"; exit 2; }
 
     # 检查系统架构
     print_step "系统检查"
@@ -398,6 +417,7 @@ main() {
 
     # 克隆或确认项目目录
     clone_project
+    check_project_directory || { print_error "目标目录不包含项目文件"; exit 1; }
 
     # 配置 API Key
     configure_api_key

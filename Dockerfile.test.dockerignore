@@ -1,6 +1,15 @@
 .git/
 .env*
 data/
+app/volumes/
+**/user_data/
+**/.env*
+**/*.db*
+**/*.log
+**/*.bak*
+**/__pycache__/
+**/runtime/
+**/secrets/
 secrets/
 .codex-backups/
 __pycache__/

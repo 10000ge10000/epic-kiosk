@@ -11,7 +11,6 @@ using browser automation and scheduling capabilities.
 """
 
 import asyncio
-import json
 import os
 import signal
 import sys
@@ -169,7 +168,7 @@ async def execute_browser_tasks(headless: bool = True) -> ErrorType:
 
             if os.getenv("EPIC_VERIFY_ONLY", "").lower() in {"1", "true", "yes", "on"}:
                 # 托管验证只确认 Epic 登录，不应顺带领取当前周免游戏。
-                logger.success("✅ 登录成功，验证模式跳过领取")
+                logger.success("VERIFY_RESULT:verified")
                 _log_epic_runtime_metrics()
                 return ErrorType.SUCCESS
 
@@ -211,9 +210,8 @@ async def execute_browser_tasks(headless: bool = True) -> ErrorType:
     except Exception as exc:
         logger.exception(exc)
         if _is_driver_disconnect_error(exc):
-            logger.error("❌ FINAL_ERROR:network_timeout")
             _log_epic_runtime_metrics()
-            return ErrorType.NETWORK_TIMEOUT
+            return ErrorType.DRIVER_CRASH
         _log_epic_runtime_metrics()
         return ErrorType.UNKNOWN
 
@@ -227,12 +225,8 @@ async def deploy():
     """
     headless = True
 
-    # Log current configuration for debugging
-    sj = settings.model_dump(mode="json")
-    sj["headless"] = headless
-    logger.debug(
-        f"Starting deployment with configuration: {json.dumps(sj, indent=2, ensure_ascii=False)}"
-    )
+    # 完整配置含账号和服务凭据，禁止写入日志。
+    logger.debug(f"Starting deployment headless={headless}")
 
     # Execute an immediate collection task
     result = await execute_browser_tasks(headless=headless)

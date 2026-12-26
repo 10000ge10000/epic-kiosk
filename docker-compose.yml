@@ -99,7 +99,6 @@ services:
     secrets:
       - internal_api_token
       - epic_credential_keys
-      - captcha_gemini_api_key
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5)"]
       interval: 30s
@@ -220,8 +219,6 @@ services:
       - CAPTCHA_PROVIDER_POLL_INTERVAL=${CAPTCHA_PROVIDER_POLL_INTERVAL:-5}
       - PRIMARY_MODEL=${PRIMARY_MODEL:-gemini-3.5-flash-lite}
       - PRIMARY_MODEL_FALLBACK=deepseek-ai/DeepSeek-V4-Pro
-      # 验证码失败后的自动恢复策略
-      - COOKIE_INVALID_MAX_RETRIES=${COOKIE_INVALID_MAX_RETRIES:-1}
       - TASK_SPACING_SECONDS=10
       - EPIC_ENABLE_GEOIP=${EPIC_ENABLE_GEOIP:-0}
     depends_on:
@@ -262,9 +259,6 @@ services:
       - DATA_DIR=/tmp/epic-kiosk-test
       - ENABLE_APSCHEDULER=false
       - INTERNAL_API_TOKEN=test-internal-token
-      - EPIC_CREDENTIAL_KEYS_FILE=/run/secrets/epic_credential_keys
-    secrets:
-      - epic_credential_keys
 
 secrets:
   internal_api_token:
