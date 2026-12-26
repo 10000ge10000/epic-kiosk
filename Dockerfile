@@ -20,7 +20,7 @@ RUN pip install --no-cache-dir \
     python-multipart==0.0.32 \
     jinja2==3.1.6 \
     httpx==0.28.1 \
-    cryptography==49.0.0 \
+    cryptography==50.0.2 \
     starlette==1.3.1 \
     pydantic==2.13.4 \
     loguru==0.7.3

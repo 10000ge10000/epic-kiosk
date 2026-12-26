@@ -1,11 +1,11 @@
 [project]
 name = "epic-kiosk"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
     "apscheduler>=3.11.0,<4",
     "browserforge>=1.2.0",
     "camoufox[geoip]==0.4.11",
-    "cryptography>=45.0.0",
+    "cryptography>=50.0.2",
     "fastapi>=0.115.0",
     "hcaptcha-challenger[camoufox]==0.19.0",
     "httpx>=0.28.0",
