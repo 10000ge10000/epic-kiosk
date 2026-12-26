@@ -45,6 +45,7 @@ from app.secure_store import (
     issue_account_token,
     normalize_email,
     read_secret,
+    reported_error,
     retry_uncompleted_cycle_assignments,
     cycle_progress,
     safe_profile_path,
@@ -856,12 +857,18 @@ def get_task(task_id: str, authorization: str | None = Header(default=None)):
         ]
     raw_logs = r.lrange(f"task:{task_id}:logs", 0, -1) or []
     logs = [redact_message(line.decode() if isinstance(line, bytes) else line) for line in raw_logs]
+    error = reported_error(row["error_type"], row["hint"])
+    message = row["status_message"] or "等待处理"
+    hint = row["hint"]
+    if error == "region_unavailable":
+        message = "本期部分或全部游戏在账号所在地区不可用"
+        hint = "请在官方商店核对商品是否支持当前平台和地区。"
     return {
         "status": row["state"],
-        "msg": redact_message(row["status_message"] or "等待处理"),
+        "msg": redact_message(message),
         "result": row["state"],
-        "error_type": row["error_type"],
-        "hint": redact_message(row["hint"]) if row["hint"] else None,
+        "error_type": error,
+        "hint": redact_message(hint) if hint else None,
         "created_at": row["created_at"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],

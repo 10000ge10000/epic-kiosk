@@ -168,6 +168,32 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(db.mark_cycle_complete_if_ready(self.path, new))
         self.assertEqual(db.cycle_progress(self.path)["done"], 1)
 
+    def test_legacy_region_signature_is_not_an_instruction_to_login(self):
+        _, run = self.cycle()
+        hint = "失败签名 product:region_unavailable，需排查页面流程后手动重排"
+        db.update_task(
+            self.path, run, state="manual_required", error_type="deterministic_failure", hint=hint
+        )
+        data = db.cycle_progress(self.path, details=True)
+        self.assertEqual((data["unavailable"], data["manual"], data["done"]), (1, 0, 0))
+        self.assertEqual(data["failed"] + data["pending"], 0)
+        self.assertEqual(
+            tuple(self.query("SELECT state,error_type,hint FROM task_runs WHERE run_id=?", (run,))),
+            ("manual_required", "deterministic_failure", hint),
+        )
+
+    def test_unrelated_signature_remains_manual(self):
+        _, run = self.cycle()
+        db.update_task(
+            self.path,
+            run,
+            state="manual_required",
+            error_type="deterministic_failure",
+            hint="失败签名 product:region_unavailable_ambiguous，需排查页面流程后手动重排",
+        )
+        data = db.cycle_progress(self.path, details=True)
+        self.assertEqual((data["unavailable"], data["manual"]), (0, 1))
+
     def test_no_credit_for_unassigned_completed_rows(self):
         cycle, run = self.cycle()
         with db.connect(self.path) as conn:

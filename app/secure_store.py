@@ -648,16 +648,28 @@ def cycle_retry_cooldown(attempts: int, base_seconds: int) -> int:
     return base_seconds * (2 ** (max(attempts - 1, 0) // 2))
 
 
+def reported_error(error_type: str | None, hint: str | None) -> str | None:
+    """兼容旧版地区错误的固定提示，只影响展示，不改历史终态或补跑策略。"""
+    if (
+        error_type == "deterministic_failure"
+        and hint == "失败签名 product:region_unavailable，需排查页面流程后手动重排"
+    ):
+        return "region_unavailable"
+    return error_type
+
+
 def cycle_progress(db_path: str, *, details: bool = False) -> dict[str, int] | None:
     """分母只取当前分配，所有分类互斥。旧周期孤立的完成记录不计入。"""
     with connect(db_path) as conn:
+        conn.create_function("reported_error", 2, reported_error, deterministic=True)
         row = conn.execute(
             """
             SELECT COUNT(a.email) AS total, COUNT(c.email) AS done,
-                   COUNT(CASE WHEN c.email IS NULL AND tr.error_type='region_unavailable'
+                   COUNT(CASE WHEN c.email IS NULL
+                              AND reported_error(tr.error_type, tr.hint)='region_unavailable'
                               AND tr.state IN ('failed','manual_required') THEN 1 END) AS unavailable,
                    COUNT(CASE WHEN c.email IS NULL AND tr.state='manual_required'
-                              AND COALESCE(tr.error_type, '')<>'region_unavailable'
+                              AND COALESCE(reported_error(tr.error_type, tr.hint), '')<>'region_unavailable'
                               THEN 1 END) AS manual,
                    COUNT(CASE WHEN c.email IS NULL
                               AND tr.state IN ('scheduled','queued','running','deferred')

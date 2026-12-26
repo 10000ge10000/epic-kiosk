@@ -101,6 +101,27 @@ class ApiTests(unittest.TestCase):
         with store.connect(self.db) as conn:
             self.assertIsNone(conn.execute("SELECT 1 FROM pending_credentials").fetchone())
 
+    def test_legacy_region_task_explains_the_limit_without_rewriting_history(self):
+        run, token = store.create_task_run(
+            self.db, self.cipher, self.email, "verify", secrets.token_urlsafe()
+        )
+        store.update_task(
+            self.db,
+            run,
+            state="manual_required",
+            error_type="deterministic_failure",
+            hint="失败签名 product:region_unavailable，需排查页面流程后手动重排",
+        )
+        data = self.client.get(
+            "/api/tasks/" + run, headers={"Authorization": "Bearer " + token}
+        ).json()
+        self.assertEqual(data["error_type"], "region_unavailable")
+        self.assertIn("地区", data["msg"])
+        self.assertNotIn("重排", data["hint"])
+        self.assertEqual(
+            store.task_for_token(self.db, run, token)["error_type"], "deterministic_failure"
+        )
+
     def test_lobby_shows_no_raw_logs_or_account_identifiers(self):
         marker = secrets.token_hex()
         info = json.dumps(

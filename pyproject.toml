@@ -1,6 +1,6 @@
 [project]
 name = "epic-kiosk"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
     "apscheduler>=3.11.0,<4",
     "browserforge>=1.2.0",
